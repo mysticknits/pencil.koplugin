@@ -25,7 +25,7 @@ Rotating the device is handled: annotations written in the other orientation sho
 - **Pen tip**: Draw annotations on your ebooks
 - **Eraser end**: Flip your stylus over to erase strokes instantly. It also removes KOReader text highlights it touches
 - **Highlighter**: Hold the stylus side button and drag to draw a highlighter stroke (or a KOReader text highlight, with the experimental option below); tap the side button to toggle pencil/eraser
-- **Swap Eraser/Highlighter**: Reassign which side button acts as eraser vs. highlighter from the menu
+- **Swap Eraser/Highlighter**: Swap the roles of the eraser end and the side button from the menu, if your stylus reports them the other way round
 - **Undo**: Undo your last stroke or eraser action
 - **Clear strokes**: Clear annotations for the current page or the entire document
 - **Annotation grouping**: Strokes are automatically grouped into logical annotations based on timing and proximity
@@ -61,6 +61,8 @@ Earlier releases of this plugin required replacing KOReader's `/frontend/device/
 
 If you can't update KOReader, use [release 0.5.0](https://github.com/mysticknits/pencil.koplugin/releases/tag/0.5.0) or earlier. Those releases include the `input.lua` file and installation instructions for KOReader 2026.03 "Snowflake".
 
+**Don't go back to 0.5.0 on books you've written in with 0.6.0 or newer.** From 0.6.0, Pencil saves ink in a new, much smaller format that older versions can't read, and opening those books in an older version can erase their ink. Back up your books' `.sdr` folders before switching versions.
+
 ## Configuring the Pencil Plugin
 
 1. Enable the plugin from the Pencil menu (Top menu > More tools > Pencil > Enabled)
@@ -75,7 +77,7 @@ If you can't update KOReader, use [release 0.5.0](https://github.com/mysticknits
 ## Questions or Issues with the Plugin
 
 If you have any questions or a feature request, please submit an issue in this repo.
-If you're experiencing issues with the plugin, please enable input debug mode in the Pencil menu, reproduce the issue, and include the debug log file in your issue report. On a Kobo the log is at `.adds/koreader/pencil_input_debug.log`, and **Clear debug log** in the Pencil menu starts a fresh one.
+If you're experiencing issues with the plugin, please enable input debug mode in the Pencil menu, reproduce the issue, and include the debug log file in your issue report. On a Kobo the log is at `.adds/koreader/pencil_input_debug.log`, and **Clear debug log** in the Pencil menu starts a fresh one. **Show annotation status** in the Pencil menu shows where this book's ink is saved and how many strokes each page has, which is also handy to include.
 
 ## Experimental Features
 
@@ -96,6 +98,8 @@ When enabled, the picker also shows pen width options (3, 5, 7, 9), rendered as 
 ### Text highlight (side button)
 
 When enabled, holding the stylus side button while dragging across words creates a KOReader text highlight, like long-pressing and choosing Highlight. When disabled, the side button draws a freehand highlighter stroke instead.
+
+In EPUBs, a highlight can cross pages: drag into the bottom-right corner to carry on onto the next page, or into the top-left corner to go back. When you lift the pen, the highlight is saved and you're back on the page you started on. This uses KOReader's "Auto-scroll when selection reaches a corner" setting, which is on by default.
 
 **To enable:** Pencil menu > Experimental > Text highlight (side button)
 
