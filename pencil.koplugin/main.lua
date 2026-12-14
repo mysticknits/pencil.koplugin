@@ -10,6 +10,7 @@ local CenterContainer = require("ui/widget/container/centercontainer")
 local DataStorage = require("datastorage")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
+local DocSettings = require("docsettings")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local GestureRange = require("ui/gesturerange")
@@ -3288,8 +3289,7 @@ end
 
 -- Directory holding per-group preview JPEGs for this document.
 function Pencil:getImagesDir()
-    if not self.ui or not self.ui.doc_settings then return nil end
-    local sidecar_dir = self.ui.doc_settings.doc_sidecar_dir
+    local sidecar_dir = self:getSidecarDir()
     if not sidecar_dir then return nil end
     return sidecar_dir .. "/pencil_images"
 end
@@ -4199,13 +4199,39 @@ function Pencil:paintTo(bb, x, y)
     end
 end
 
+-- The folder this book's ink lives in: the one KOReader keeps the book's
+-- metadata in, per "Book metadata location" (next to the book, in
+-- docsettings/, or in hash/). Before #12 this was always the folder next to
+-- the book.
+--
+-- Resolved once per document path, so changing the setting mid-book doesn't
+-- split the ink across two folders: it moves on the next open, which is also
+-- when KOReader moves its own metadata (DocSettings:flush on close).
+function Pencil:getSidecarDir()
+    local ui = self.ui
+    if not ui then return nil end
+    local doc_path = ui.document and ui.document.file
+    local cache = self._sidecar_dir_cache
+    if cache and cache.path == doc_path then return cache.dir end
+
+    local dir
+    if type(doc_path) == "string" and doc_path ~= "" then
+        local ok, preferred = pcall(DocSettings.getSidecarDir, DocSettings, doc_path)
+        if ok and type(preferred) == "string" and preferred ~= "" then
+            dir = preferred
+        end
+    end
+    -- Fallback when the document path isn't known yet.
+    dir = dir or (ui.doc_settings and ui.doc_settings.doc_sidecar_dir)
+    if dir and doc_path then
+        self._sidecar_dir_cache = { path = doc_path, dir = dir }
+    end
+    return dir
+end
+
 -- Get the pencil strokes file path for this document
 function Pencil:getStrokesFilePath()
-    if not self.ui or not self.ui.doc_settings then
-        logger.warn("Pencil: doc_settings not available")
-        return nil
-    end
-    local sidecar_dir = self.ui.doc_settings.doc_sidecar_dir
+    local sidecar_dir = self:getSidecarDir()
     if sidecar_dir then
         return sidecar_dir .. "/pencil_strokes.lua"
     end
@@ -4221,9 +4247,70 @@ function Pencil:rememberStrokesFilePath(filepath)
     end
 end
 
--- Recover pencil_strokes.lua after KOReader moves metadata.lua to a new
--- sidecar following a document rename. Both paths are assumed to be on the
--- same filesystem, so os.rename provides an atomic move.
+-- Move a file. os.rename is atomic but only works within one filesystem; a
+-- book on an SD card with its metadata in docsettings/ on internal storage
+-- needs a copy. The original is only removed once a complete copy exists, so
+-- a failed move never loses it. Returns true, or nil and an error.
+local function moveFile(from, to)
+    local ok, err = os.rename(from, to)
+    if ok then return true end
+    local copy_err = require("ffi/util").copyFile(from, to)
+    local size = lfs.attributes(from, "size")
+    if copy_err or not size or lfs.attributes(to, "size") ~= size then
+        os.remove(to)
+        return nil, copy_err or err or "incomplete copy"
+    end
+    os.remove(from)
+    return true
+end
+
+-- Move a folder of files (pencil_images/ is flat). Files that fail to move
+-- stay where they were.
+local function moveDir(from, to)
+    if os.rename(from, to) then return true end
+    if not require("util").makePath(to) then return nil, "cannot create " .. to end
+    local all_ok = true
+    for name in lfs.dir(from) do
+        if name ~= "." and name ~= ".." then
+            if not moveFile(from .. "/" .. name, to .. "/" .. name) then all_ok = false end
+        end
+    end
+    if all_ok then lfs.rmdir(from) end
+    return all_ok or nil, "some files could not be moved"
+end
+
+-- Where this book's ink was saved before, if not where it belongs now: the
+-- path remembered in its metadata (set on every save), or otherwise any of the
+-- three places KOReader can keep a book's metadata.
+function Pencil:findPreviousStrokesFile(current)
+    local settings = self.ui and self.ui.doc_settings
+    local remembered = settings and settings:readSetting(STROKES_PATH_SETTING)
+    if type(remembered) == "string" and remembered ~= "" and remembered ~= current
+            and lfs.attributes(remembered, "mode") == "file" then
+        return remembered
+    end
+    local doc_path = self.ui and self.ui.document and self.ui.document.file
+    if type(doc_path) ~= "string" then return nil end
+    local locations = { "doc", "dir" }
+    -- The hash location means hashing the book, so only look there when
+    -- KOReader says some book uses it.
+    local ok_hash, hash_used = pcall(DocSettings.isHashLocationEnabled)
+    if ok_hash and hash_used == true then locations[3] = "hash" end
+    for _, location in ipairs(locations) do
+        local ok, dir = pcall(DocSettings.getSidecarDir, DocSettings, doc_path, location)
+        if ok and type(dir) == "string" and dir ~= "" then
+            local candidate = dir .. "/pencil_strokes.lua"
+            if candidate ~= current and lfs.attributes(candidate, "mode") == "file" then
+                return candidate
+            end
+        end
+    end
+    return nil
+end
+
+-- Bring pencil_strokes.lua (and the annotation previews) to where this book's
+-- ink belongs now, when it was saved somewhere else: after the book was
+-- renamed or moved, or after "Book metadata location" changed (#12).
 function Pencil:migrateStrokesFileIfNeeded()
     local current = self:getStrokesFilePath()
     local settings = self.ui and self.ui.doc_settings
@@ -4234,18 +4321,31 @@ function Pencil:migrateStrokesFileIfNeeded()
         return current
     end
 
-    local previous = settings:readSetting(STROKES_PATH_SETTING)
-    if type(previous) ~= "string" or previous == "" or previous == current
-            or lfs.attributes(previous, "mode") ~= "file" then
-        return current
+    local previous = self:findPreviousStrokesFile(current)
+    if not previous then return current end
+
+    -- The new sidecar folder may not exist yet: KOReader only creates it when
+    -- it next saves the book's metadata.
+    local new_sidecar = current:match("^(.*)/[^/]+$")
+    if new_sidecar and lfs.attributes(new_sidecar, "mode") ~= "directory" then
+        local made, make_err = require("util").makePath(new_sidecar)
+        if not made then
+            logger.warn("Pencil: cannot create sidecar folder", new_sidecar, "error:", make_err,
+                "- keeping ink at", previous)
+            self._sidecar_dir_cache = { path = self.ui.document.file,
+                dir = previous:match("^(.*)/[^/]+$") }
+            return previous
+        end
     end
 
     local old_sidecar = previous:match("^(.*)/[^/]+$")
-    local moved, err = os.rename(previous, current)
+    local moved, err = moveFile(previous, current)
     if not moved then
+        -- Keep using the old file rather than starting an empty one here.
         logger.warn("Pencil: failed to move strokes file from", previous,
             "to", current, "error:", err)
-        return current
+        self._sidecar_dir_cache = { path = self.ui.document.file, dir = old_sidecar }
+        return previous
     end
 
     self:rememberStrokesFilePath(current)
@@ -4259,7 +4359,7 @@ function Pencil:migrateStrokesFileIfNeeded()
         local old_images = old_sidecar .. "/pencil_images"
         if lfs.attributes(old_images, "mode") == "directory"
                 and not lfs.attributes(new_images, "mode") then
-            local moved_images, images_err = os.rename(old_images, new_images)
+            local moved_images, images_err = moveDir(old_images, new_images)
             if moved_images then
                 logger.info("Pencil: moved annotation images to", new_images)
             else
@@ -4269,12 +4369,18 @@ function Pencil:migrateStrokesFileIfNeeded()
         end
     end
 
-    -- rmdir only succeeds when the legacy sidecar is empty. If KOReader or
-    -- another plugin left data there, it is preserved without extra handling.
+    -- Remove the old sidecar folder if that left it empty (KOReader's own
+    -- helper only ever removes empty folders). If KOReader or another plugin
+    -- still keeps data there, it stays.
     if old_sidecar then
-        local removed = lfs.rmdir(old_sidecar)
-        if removed then
-            logger.info("Pencil: removed empty legacy sidecar", old_sidecar)
+        -- KOReader's helper also prunes the empty parent folders it made under
+        -- docsettings/ or hash/; plain rmdir is the fallback.
+        pcall(DocSettings.removeSidecarDir, old_sidecar)
+        if lfs.attributes(old_sidecar, "mode") == "directory" then
+            lfs.rmdir(old_sidecar)
+        end
+        if lfs.attributes(old_sidecar, "mode") ~= "directory" then
+            logger.info("Pencil: removed empty old sidecar", old_sidecar)
         end
     end
 

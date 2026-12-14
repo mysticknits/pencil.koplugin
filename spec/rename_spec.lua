@@ -20,7 +20,7 @@ end
 local function loadPencil()
     local stubbed = {
         "ffi/blitbuffer", "ui/widget/container/centercontainer", "datastorage",
-        "device", "dispatcher", "ui/widget/container/framecontainer", "ui/geometry",
+        "device", "dispatcher", "docsettings", "ui/widget/container/framecontainer", "ui/geometry",
         "ui/gesturerange", "ui/widget/horizontalgroup", "ui/widget/horizontalspan",
         "ui/widget/verticalgroup", "ui/widget/verticalspan", "ui/size",
         "ui/widget/infomessage", "ui/widget/container/widgetcontainer",
