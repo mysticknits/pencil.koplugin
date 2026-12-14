@@ -370,4 +370,136 @@ describe("Geometry", function()
         end)
     end)
 
+    describe("highlighter coverage", function()
+        -- The pixels drawThickLine paints for a polyline, as a set "x,y" -> count
+        -- of how many squares cover it (mirrors Pencil:drawThickLine).
+        local function stampedPixels(points, width)
+            local px = {}
+            local half_w = math.floor(width / 2)
+            local function stamp(sx, sy)
+                for y = sy, sy + width - 1 do
+                    for x = sx, sx + width - 1 do
+                        local k = x .. "," .. y
+                        px[k] = (px[k] or 0) + 1
+                    end
+                end
+            end
+            local function segment(x1, y1, x2, y2)
+                local dx, dy = x2 - x1, y2 - y1
+                local dist = math.sqrt(dx * dx + dy * dy)
+                if dist < 1 then return stamp(x1 - half_w, y1 - half_w) end
+                local steps = Geometry.segmentStepCount(dist, width)
+                for i = 0, steps do
+                    local t = i / steps
+                    stamp(math.floor(x1 + dx * t) - half_w, math.floor(y1 + dy * t) - half_w)
+                end
+            end
+            if #points == 1 then
+                segment(points[1][1], points[1][2], points[1][1], points[1][2])
+            end
+            for i = 2, #points do
+                segment(points[i - 1][1], points[i - 1][2], points[i][1], points[i][2])
+            end
+            return px
+        end
+
+        -- How many times each pixel is painted by a list of rects.
+        local function rectPixels(rects)
+            local px = {}
+            for _, r in ipairs(rects) do
+                for y = r.y, r.y + r.h - 1 do
+                    for x = r.x, r.x + r.w - 1 do
+                        local k = x .. "," .. y
+                        px[k] = (px[k] or 0) + 1
+                    end
+                end
+            end
+            return px
+        end
+
+        local function fullRects(points, width)
+            local rows = {}
+            if #points == 1 then
+                Geometry.addSegmentRows(rows, points[1][1], points[1][2], points[1][1], points[1][2], width)
+            end
+            for i = 2, #points do
+                Geometry.addSegmentRows(rows, points[i - 1][1], points[i - 1][2], points[i][1], points[i][2], width)
+            end
+            return Geometry.rowsToRects(Geometry.mergeRows(rows))
+        end
+
+        -- Live drawing: segment by segment, subtracting what's already covered.
+        local function liveRects(points, width)
+            local cover, rects = {}, {}
+            local function add(x1, y1, x2, y2)
+                local rows = Geometry.mergeRows(Geometry.addSegmentRows({}, x1, y1, x2, y2, width))
+                for _, r in ipairs(Geometry.rowsToRects(Geometry.subtractCover(cover, rows))) do
+                    rects[#rects + 1] = r
+                end
+            end
+            add(points[1][1], points[1][2], points[1][1], points[1][2])  -- pen down: a dot
+            for i = 2, #points do
+                add(points[i - 1][1], points[i - 1][2], points[i][1], points[i][2])
+            end
+            return rects
+        end
+
+        local function assertCoversEachPixelOnce(px, expected)
+            local n = 0
+            for k, count in pairs(px) do
+                assert.is_truthy(expected[k], "painted outside the stroke at " .. k)
+                assert.are.equal(1, count, "pixel " .. k .. " blended " .. count .. " times")
+                n = n + 1
+            end
+            for k in pairs(expected) do
+                assert.is_truthy(px[k], "stroke pixel " .. k .. " not painted")
+            end
+            return n
+        end
+
+        local strokes = {
+            ["a dot"] = { { 50, 50 } },
+            ["a horizontal line"] = { { 10, 40 }, { 210, 40 } },
+            ["a dense raw-input line"] = (function()
+                local p = {}
+                for x = 10, 300, 3 do p[#p + 1] = { x, 60 + (x % 7 == 0 and 1 or 0) } end
+                return p
+            end)(),
+            ["a diagonal"] = { { 0, 0 }, { 120, 90 } },
+            ["a stroke that doubles back over itself"] = { { 20, 20 }, { 200, 20 }, { 30, 26 }, { 220, 30 } },
+            ["a zigzag"] = { { 0, 100 }, { 40, 60 }, { 80, 100 }, { 120, 60 }, { 160, 100 } },
+        }
+
+        for name, points in pairs(strokes) do
+            for _, width in ipairs({ 1, 12, 20, 40 }) do
+                it("covers " .. name .. " (width " .. width .. ") exactly once, repainted", function()
+                    assertCoversEachPixelOnce(rectPixels(fullRects(points, width)), stampedPixels(points, width))
+                end)
+                it("covers " .. name .. " (width " .. width .. ") exactly once, drawn live", function()
+                    assertCoversEachPixelOnce(rectPixels(liveRects(points, width)), stampedPixels(points, width))
+                end)
+            end
+        end
+
+        it("draws a straight horizontal stroke as one rectangle", function()
+            local rects = fullRects({ { 10, 40 }, { 210, 40 } }, 20)
+            assert.are.equal(1, #rects)
+            assert.are.same({ x = 0, y = 30, w = 220, h = 20 }, rects[1])
+        end)
+
+        it("subtractCover returns nothing for ground already covered", function()
+            local cover = {}
+            local rows = Geometry.mergeRows(Geometry.addSegmentRows({}, 0, 0, 50, 0, 10))
+            Geometry.subtractCover(cover, rows)
+            local again = Geometry.mergeRows(Geometry.addSegmentRows({}, 10, 0, 30, 0, 10))
+            assert.are.same({}, Geometry.subtractCover(cover, again))
+        end)
+
+        it("mergeRows joins touching and overlapping intervals", function()
+            local rows = { [5] = { { 20, 30 }, { 0, 10 }, { 10, 15 }, { 25, 40 }, { 50, 60 } } }
+            Geometry.mergeRows(rows)
+            assert.are.same({ { 0, 15 }, { 20, 40 }, { 50, 60 } }, rows[5])
+        end)
+    end)
+
 end)

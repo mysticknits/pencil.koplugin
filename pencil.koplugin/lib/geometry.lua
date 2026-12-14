@@ -226,4 +226,141 @@ function Geometry.captureStripRect(bbox, sw, sh, v_margin, min_h)
     return { x0 = 0, y0 = y0, x1 = sw, y1 = y1 }
 end
 
+-- Highlighter coverage, row by row.
+--
+-- A highlighter is blended onto the page (multiplied, like KOReader's own
+-- highlights), so the text under it stays readable. Blending is not
+-- idempotent: a pixel blended twice comes out darker. So a highlighter stroke
+-- must touch each pixel exactly once, even though it is drawn as overlapping
+-- squares. These helpers describe what a stroke covers as "rows": a table
+-- mapping y to a list of half-open x intervals { x0, x1 }.
+
+--- Add to `rows` the width×width squares drawThickLine stamps along a segment
+-- (same positions, so a highlighter covers exactly what it used to paint).
+-- Intervals are appended unsorted and may overlap; call mergeRows afterwards.
+-- @return rows
+function Geometry.addSegmentRows(rows, x1, y1, x2, y2, width)
+    local half_w = math.floor(width / 2)
+    local dx, dy = x2 - x1, y2 - y1
+    local dist = math.sqrt(dx * dx + dy * dy)
+    local steps = dist < 1 and 0 or Geometry.segmentStepCount(dist, width)
+    for i = 0, steps do
+        local sx, sy
+        if steps == 0 then
+            sx, sy = x1 - half_w, y1 - half_w
+        else
+            local t = i / steps
+            sx = math.floor(x1 + dx * t) - half_w
+            sy = math.floor(y1 + dy * t) - half_w
+        end
+        local ex = sx + width
+        for y = sy, sy + width - 1 do
+            local row = rows[y]
+            if not row then
+                rows[y] = { { sx, ex } }
+            else
+                -- Consecutive stamps mostly overlap the previous one: extend it
+                -- in place rather than growing the list.
+                local last = row[#row]
+                if sx <= last[2] and ex >= last[1] then
+                    if sx < last[1] then last[1] = sx end
+                    if ex > last[2] then last[2] = ex end
+                else
+                    row[#row + 1] = { sx, ex }
+                end
+            end
+        end
+    end
+    return rows
+end
+
+-- Sort one row's intervals and merge any that overlap or touch.
+local function mergeRow(row)
+    if #row < 2 then return row end
+    table.sort(row, function(a, b) return a[1] < b[1] end)
+    local out = { row[1] }
+    for i = 2, #row do
+        local cur, last = row[i], out[#out]
+        if cur[1] <= last[2] then
+            if cur[2] > last[2] then last[2] = cur[2] end
+        else
+            out[#out + 1] = cur
+        end
+    end
+    return out
+end
+
+--- Make every row a sorted list of disjoint intervals.
+-- @return rows
+function Geometry.mergeRows(rows)
+    for y, row in pairs(rows) do
+        rows[y] = mergeRow(row)
+    end
+    return rows
+end
+
+--- What of `rows` is not yet in `cover`: returns those pieces (merged rows),
+-- and adds `rows` to `cover`. Both inputs must be merged. Used while a
+-- highlighter stroke is being drawn, segment by segment, so the joins between
+-- segments aren't blended twice.
+-- @return rows still to paint
+function Geometry.subtractCover(cover, rows)
+    local fresh = {}
+    for y, row in pairs(rows) do
+        local covered = cover[y]
+        local out = {}
+        if not covered then
+            for i, iv in ipairs(row) do out[i] = { iv[1], iv[2] } end
+        else
+            local j = 1
+            for _, iv in ipairs(row) do
+                local a, b = iv[1], iv[2]
+                -- skip covered intervals entirely left of this one
+                while j <= #covered and covered[j][2] <= a do j = j + 1 end
+                local k = j
+                while a < b and k <= #covered and covered[k][1] < b do
+                    local c = covered[k]
+                    if c[1] > a then out[#out + 1] = { a, c[1] } end
+                    if c[2] > a then a = c[2] end
+                    k = k + 1
+                end
+                if a < b then out[#out + 1] = { a, b } end
+            end
+        end
+        if #out > 0 then fresh[y] = out end
+        local merged = covered or {}
+        for _, iv in ipairs(row) do merged[#merged + 1] = { iv[1], iv[2] } end
+        cover[y] = mergeRow(merged)
+    end
+    return fresh
+end
+
+--- Turn merged rows into rectangles { x, y, w, h }, joining consecutive rows
+-- that share an interval, so a straight stroke is a handful of rectangles
+-- rather than one per pixel row.
+-- @return list of rectangles
+function Geometry.rowsToRects(rows)
+    local ys = {}
+    for y in pairs(rows) do ys[#ys + 1] = y end
+    table.sort(ys)
+    local rects = {}
+    local open, prev_y = {}, nil
+    for _, y in ipairs(ys) do
+        local next_open = {}
+        for _, iv in ipairs(rows[y]) do
+            local key = iv[1] .. ":" .. iv[2]
+            local r = (prev_y == y - 1) and open[key] or nil
+            if r then
+                r.h = r.h + 1
+            else
+                r = { x = iv[1], y = y, w = iv[2] - iv[1], h = 1 }
+                rects[#rects + 1] = r
+            end
+            next_open[key] = r
+        end
+        open, prev_y = next_open, y
+    end
+    return rects
+end
+
 return Geometry
