@@ -50,6 +50,10 @@ local TOOL_ERASER = "eraser"
 local COLOR_PICKER_DELAY_MS = 500  -- How long pen must be held still (milliseconds)
 local COLOR_PICKER_TOLERANCE_PIXELS = 15  -- How many pixels pen can move while "still"
 
+-- While dragging across text, the selection catches up with the pen this often.
+-- The pen reports far faster than an e-ink screen can follow.
+local EXTEND_INTERVAL_MS = 250
+
 -- Annotation grouping constants
 local GROUP_TIME_THRESHOLD_S = 10   -- seconds between strokes to be grouped
 local GROUP_SPATIAL_THRESHOLD = 200 -- pixels between bboxes to be grouped
@@ -134,6 +138,9 @@ local Pencil = InputContainer:extend{
     },
 
     -- Side button state
+    extend_pending = false,  -- Where the pen is, until the text selection catches up
+    extend_timer = false,
+    extended_at = false,
     side_button_down = false,
     side_button_used_for_highlight = false,  -- Track if button was used during a stroke
 
@@ -452,8 +459,9 @@ function Pencil:routeStylusSlot(input, slot)
         if current_slot_id >= 0 and not self.highlighting then
             self:startTextHighlight(slot.x or 0, slot.y or 0)
         elseif current_slot_id >= 0 and self.highlighting then
-            self:extendTextHighlight(slot.x or 0, slot.y or 0)
+            self:queueTextHighlight(slot.x or 0, slot.y or 0)
         elseif current_slot_id < 0 and self.highlighting then
+            self:flushTextHighlight(true)
             self:finishTextHighlight()
         end
         return true
@@ -788,7 +796,10 @@ end
 -- self.view.highlight.temp[page] and inversion-paints each sbox. All we
 -- have to do is populate that table with our current sboxes, then
 -- setDirty so a repaint runs.
-function Pencil:_paintTempSelection()
+--
+-- `changed_only`: refresh just the lines that differ from the last preview. An
+-- e-ink screen takes far longer over a whole page.
+function Pencil:_paintTempSelection(changed_only)
     if not (self.ui and self.ui.view and self.ui.view.highlight and self.ui.highlight) then
         return
     end
@@ -796,12 +807,19 @@ function Pencil:_paintTempSelection()
     local temp = self.ui.view.highlight.temp
     -- Reset any previous frame's temp entries so stale sboxes from earlier
     -- in the drag don't linger after the selection shrinks.
+    local page_key = rh.hold_pos and rh.hold_pos.page or 1
+    local shown = temp[page_key]
+    local boxes = rh.selected_text and rh.selected_text.sboxes
     for k in pairs(temp) do temp[k] = nil end
-    if rh.selected_text and rh.selected_text.sboxes and #rh.selected_text.sboxes > 0 then
-        local page_key = rh.hold_pos and rh.hold_pos.page or 1
-        temp[page_key] = rh.selected_text.sboxes
+    if boxes and #boxes > 0 then
+        temp[page_key] = boxes
     end
-    UIManager:setDirty(self.ui.dialog or self.ui.view, "ui")
+    local region
+    if changed_only and boxes then
+        region = self:changedSelectionRegion(page_key, shown or {}, boxes)
+        if not region then return end -- nothing on screen changes
+    end
+    UIManager:setDirty(self.ui.dialog or self.ui.view, "ui", region)
 end
 
 -- Clear the in-progress selection preview. Called on pen lift before we
@@ -859,7 +877,65 @@ function Pencil:startTextHighlight(raw_x, raw_y)
     self.pen_down = true
 
     -- Show the first-word preview immediately.
-    self:_paintTempSelection()
+    self:_paintTempSelection(true)
+end
+
+-- The part of the screen covering the lines that differ between two lists of
+-- selection boxes, or nil if none do.
+function Pencil:changedSelectionRegion(page, old, new)
+    local function key(box) return table.concat({ box.x, box.y, box.w, box.h }, ",") end
+    local in_old, in_new = {}, {}
+    for _i, box in ipairs(old) do in_old[key(box)] = true end
+    for _i, box in ipairs(new) do in_new[key(box)] = true end
+    local x0, y0, x1, y1
+    local function add(boxes, others)
+        for _i, box in ipairs(boxes) do
+            -- PDF boxes are in page coordinates; nil when off the screen
+            local rect = not others[key(box)] and self.ui.view:pageToScreenTransform(page, box)
+            if rect then
+                x0 = math.min(x0 or rect.x, rect.x)
+                y0 = math.min(y0 or rect.y, rect.y)
+                x1 = math.max(x1 or 0, rect.x + rect.w)
+                y1 = math.max(y1 or 0, rect.y + rect.h)
+            end
+        end
+    end
+    add(old, in_new)
+    add(new, in_old)
+    if not x0 then return nil end
+    local pad = 4 -- the document's own selection can be slightly larger
+    x0, y0 = math.max(0, math.floor(x0) - pad), math.max(0, math.floor(y0) - pad)
+    x1 = math.min(Screen:getWidth(), math.ceil(x1) + pad)
+    y1 = math.min(Screen:getHeight(), math.ceil(y1) + pad)
+    if x1 <= x0 or y1 <= y0 then return nil end
+    return Geom:new{ x = x0, y = y0, w = x1 - x0, h = y1 - y0 }
+end
+
+-- Is the pen where ReaderHighlight:onHoldPan may scroll an EPUB on? That's the
+-- outer eighth of the screen both ways. Which corners count depends on the
+-- reading direction; it sorts that out.
+function Pencil:isInScrollCorner(x, y)
+    local rh = self.ui.highlight
+    if not (self.ui.rolling and rh.allow_corner_scroll) then return false end
+    if rh.was_in_some_corner then return true end -- it needs to see the pen leave
+    local w = rh.screen_w or Screen:getWidth()
+    local h = rh.screen_h or Screen:getHeight()
+    return (x < w / 8 or x > w * 7 / 8) and (y < h / 8 or y > h * 7 / 8)
+end
+
+-- What a selection looks like on screen: its text, and where it starts and
+-- ends (the page can scroll under it).
+local function selectionKey(selected)
+    if not selected then return "" end
+    local key = { tostring(selected.text) }
+    local boxes = selected.sboxes
+    if type(boxes) == "table" and #boxes > 0 then
+        for _i, box in ipairs({ boxes[1], boxes[#boxes] }) do
+            key[#key + 1] = string.format("%s,%s,%s,%s", tostring(box.x), tostring(box.y),
+                tostring(box.w), tostring(box.h))
+        end
+    end
+    return table.concat(key, "|")
 end
 
 -- Extend the active text-highlight selection to a new raw stylus position.
@@ -873,21 +949,38 @@ function Pencil:extendTextHighlight(raw_x, raw_y)
 
     local screen_x, screen_y = self:transformCoordinates(raw_x, raw_y)
 
-    -- Let ReaderHighlight extend the selection as it does for a finger
-    -- long-press drag. In EPUBs, that scrolls on to the next page when the
-    -- pen goes into the bottom right corner (back at the top left), so a
-    -- highlight can cross pages. Lifting undoes the scroll (rh:clear() in
-    -- finishTextHighlight). It returns false when long-press is set to "Do
-    -- nothing"; we still highlight then, within the page.
-    local ok_pan, handled = pcall(rh.onHoldPan, rh, nil,
-        { pos = Geom:new{ x = screen_x, y = screen_y, w = 0, h = 0 } })
-    if not ok_pan then
-        logger.warn("Pencil: onHoldPan failed:", tostring(handled))
-    elseif handled ~= false then
-        self:_paintTempSelection()
-        return
+    -- In the corners of an EPUB page, let ReaderHighlight extend the selection
+    -- as it does for a finger long-press drag: that scrolls on to the next page
+    -- in the bottom right corner (back at the top left), so a highlight can
+    -- cross pages. Lifting undoes the scroll (rh:clear() in finishTextHighlight).
+    -- Elsewhere we do it ourselves, as onHoldPan refreshes the whole page each
+    -- time. It returns false when long-press is set to "Do nothing"; we still
+    -- highlight then, within the page.
+    if self:isInScrollCorner(screen_x, screen_y) then
+        local before = selectionKey(rh.selected_text)
+        local ok_pan, handled = pcall(rh.onHoldPan, rh, nil,
+            { pos = Geom:new{ x = screen_x, y = screen_y, w = 0, h = 0 } })
+        if not ok_pan then
+            logger.warn("Pencil: onHoldPan failed:", tostring(handled))
+        elseif handled ~= false then
+            if selectionKey(rh.selected_text) ~= before then
+                self:_paintTempSelection()
+            end
+            return
+        end
+    else
+        -- Coming from outside a corner, the next one scrolls.
+        rh.allow_hold_pan_corner_scroll = true
     end
 
+    if self.ui.paging then
+        -- Off the page: keep what's selected.
+        local area = self.ui.view:getScreenPageArea(rh.hold_pos.page)
+        if area and (screen_x < area.x or screen_x > area.x + area.w
+                or screen_y < area.y or screen_y > area.y + area.h) then
+            return
+        end
+    end
     local page_pos = self.ui.view:screenToPageTransform({ x = screen_x, y = screen_y })
     if not page_pos then return end
     rh.holdpan_pos = page_pos
@@ -898,9 +991,49 @@ function Pencil:extendTextHighlight(raw_x, raw_y)
                                self.ui.document, rh.hold_pos, rh.holdpan_pos)
     if ok and selected and selected.pos0 and selected.pos1 then
         rh.selected_text = selected
-        -- Repaint preview with the new sboxes.
-        self:_paintTempSelection()
+        rh.is_word_selection = false
+        rh.selected_text_start_xpointer = rh.selected_text_start_xpointer or selected.pos0
+        self:_paintTempSelection(true)
     end
+end
+
+-- Extend the selection to a raw pen position, now or shortly. Only the latest
+-- position counts: those the pen passed meanwhile are skipped, so the
+-- selection never trails behind working through old ones.
+function Pencil:queueTextHighlight(raw_x, raw_y)
+    self.extend_pending = { x = raw_x, y = raw_y }
+    if not self.extended_at or time.to_ms(time.now() - self.extended_at) >= EXTEND_INTERVAL_MS then
+        self:flushTextHighlight()
+    elseif not self.extend_timer then
+        local timer
+        timer = function()
+            if self.extend_timer ~= timer then return end
+            self.extend_timer = nil
+            self:flushTextHighlight()
+        end
+        self.extend_timer = timer
+        UIManager:scheduleIn(EXTEND_INTERVAL_MS / 1000, timer)
+    end
+end
+
+-- Bring the selection up to the pen. `final`: the pen is done.
+function Pencil:flushTextHighlight(final)
+    if self.extend_timer then
+        UIManager:unschedule(self.extend_timer)
+        self.extend_timer = nil
+    end
+    local point = self.extend_pending
+    self.extend_pending = nil
+    if point and self.highlighting then
+        local rh = self.ui and self.ui.highlight
+        if final and rh and not rh.was_in_some_corner then
+            -- Ending in a page corner: select up to there, don't scroll on.
+            rh.allow_hold_pan_corner_scroll = false
+        end
+        self:extendTextHighlight(point.x, point.y)
+        self.extended_at = time.now()
+    end
+    if final then self.extended_at = nil end
 end
 
 -- Persist the current selection as a KOReader highlight annotation and reset.
