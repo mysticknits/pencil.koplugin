@@ -25,8 +25,11 @@ Rotating the device is handled: annotations written in the other orientation sho
 - **Pen tip**: Draw annotations on your ebooks
 - **Eraser end**: Flip your stylus over to erase strokes instantly. It also removes KOReader text highlights it touches
 - **Highlighter**: Hold the stylus side button and drag to draw a highlighter stroke (or a KOReader text highlight, with the experimental option below); tap the side button to toggle pencil/eraser
+- **Side button modes**: Choose what the side button does: Highlight, Note, Hand note or Select, with a color for each (see below)
+- **Handwritten notes**: Attach a note written with the pen to a highlight, and read it where KOReader shows typed notes
 - **Swap Eraser/Highlighter**: Swap the roles of the eraser end and the side button from the menu, if your stylus reports them the other way round
 - **Undo**: Undo your last stroke or eraser action
+- **Quick tool box**: Switch tool, preset, color, width and eraser size from a small panel (see below)
 - **Clear strokes**: Clear annotations for the current page or the entire document
 - **Annotation grouping**: Strokes are automatically grouped into logical annotations based on timing and proximity
 - **Enable/disable toggle**: Turn the plugin on or off via the menu or a mapped gesture
@@ -73,6 +76,45 @@ If you can't update KOReader, use [release 0.5.0](https://github.com/mysticknits
    - **Pencil: select pencil** — switch to pencil
    - **Pencil: select eraser** — switch to eraser
    - **Pencil: undo** — undo last stroke or eraser action
+   - **Pencil: select highlighter** — switch to the highlighter (marker)
+   - **Pencil: swap to previous tool** — flip between the tool in hand and the one before it
+   - **Pencil: open tool box** — open the quick tool box (below)
+   - **Pencil: choose side button mode** — open the side button panel (below)
+
+## Quick tool box
+
+A small panel for switching tool without leaving the page. Open it from **Pencil menu > Tool box > Open tool box**, with the **Pencil: open tool box** gesture, or (optional) by holding the pen still on the page for half a second (**Tool box > Open by holding the pen still**, off by default so pausing mid-sentence doesn't open it; it replaces the experimental color picker while on).
+
+- **Tools**: Pen, Marker (highlighter), Eraser, Undo, and a close button
+- **Presets**: a row of up to six saved tools (default pens and markers). Tap to take one up; **hold** a slot, or tap the **+**, to save the tool in hand there
+- **Colors and widths**: ten pen colors, five marker colors, pen widths 3/5/7/9 and marker widths 12/20/30/40. The eraser has three sizes (10/20/40)
+- Stays open while you pick several things; tap outside or the close button to dismiss it
+- Everything is remembered between sessions. **Reset saved tools** restores the default presets
+
+Built from core KOReader widgets only. It does not exist while you draw: it's created when opened and freed when closed, nothing in the pen path knows about it, and while open only the panel repaints, not the page.
+
+## Side button modes
+
+Hold the side button, drag across text and lift the pen: the text is highlighted. To do something else with it, **keep the pen still at the end of the drag** for a moment (one second; change it in **Pencil menu > Side button > Hold at the end of a selection**). A panel opens with four choices for that selection:
+
+- **Highlight**: highlights the text, in the color you pick
+- **Note**: highlights the text and opens KOReader's note editor
+- **Hand note**: highlights the text and opens a blank sheet to write on
+- **Select**: selects the text and shows KOReader's usual menu, as if you had selected it with a finger. A single word opens the dictionary if that's what KOReader is set to do
+
+Tap a name, or tap a color in its row to pick both at once. Highlight, Note and Hand note each remember their own color. Tap outside the panel to do what a plain drag does.
+
+The choice is for that selection only; the next plain drag highlights again. To change what a plain drag does, or a color without selecting anything, hold the side button and keep the pen still for half a second **before** dragging, or use **Pencil menu > Side button**.
+
+When the experimental **Text highlight (side button)** option below is off, a plain drag in Highlight mode draws with the marker, so there's no selection to choose for. Note, Hand note and Select always work on text, whether or not that option is on.
+
+### Handwritten notes
+
+On the sheet, the pen, the eraser end and the side button (marker) work as on the page, and fingers don't draw. **Pen** opens the tool box. **Save** keeps the note; **Cancel** discards your changes, and removes the highlight if it was new. The sheet is also saved if the device goes to sleep.
+
+A handwritten note is an ordinary KOReader note on a highlight, so it's read the same way: tap the highlight to see it, and to edit or delete it. It's in the bookmark list as "Handwritten: ..."; long-press it there to see the ink. To mark highlights that have a note in the page margin, use KOReader's own note marker setting. You can also add a handwritten note with the **Hand note** button in KOReader's selection menu.
+
+The ink is kept next to the book's other KOReader data, in `pencil_notes` inside the book's `.sdr` folder. KOReader's highlight export only contains the text "Handwritten note", not the ink.
 
 ## Questions or Issues with the Plugin
 

@@ -10,6 +10,7 @@ local CenterContainer = require("ui/widget/container/centercontainer")
 local DataStorage = require("datastorage")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
+local Event = require("ui/event")
 local DocSettings = require("docsettings")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
@@ -23,6 +24,24 @@ local VerticalSpan = require("ui/widget/verticalspan")
 local ok_geom, PencilGeometry = pcall(require, "lib/geometry")
 if not ok_geom then
     PencilGeometry = require("geometry")
+end
+-- Pure tool-set logic (presets, validation, box placement). Small, loaded up
+-- front; the tool box widget itself is loaded the first time it is opened.
+local ok_toolset, Toolset = pcall(require, "lib/toolset")
+if not ok_toolset then
+    Toolset = require("toolset")
+end
+local ok_modes, SideModes = pcall(require, "lib/sidemodes")
+if not ok_modes then
+    SideModes = require("sidemodes")
+end
+local ok_side, SideButton = pcall(require, "lib/sidebutton")
+if not ok_side then
+    SideButton = require("sidebutton")
+end
+local ok_notes, HandNotes = pcall(require, "lib/handnotes")
+if not ok_notes then
+    HandNotes = require("handnotes")
 end
 local Screen = Device.screen
 local Size = require("ui/size")
@@ -46,9 +65,26 @@ local TOOL_PEN = "pen"
 local TOOL_HIGHLIGHTER = "highlighter"
 local TOOL_ERASER = "eraser"
 
+-- Human-readable tool name for toasts and menus.
+local function toolDisplayName(tool)
+    if tool == TOOL_ERASER then
+        return _("eraser")
+    elseif tool == TOOL_HIGHLIGHTER then
+        return _("highlighter")
+    end
+    return _("pencil")
+end
+
+-- Color of highlighter strokes saved before highlighter colors had names.
+local LEGACY_HIGHLIGHT_GRAY = 0xDD
+
 -- Color picker trigger settings
 local COLOR_PICKER_DELAY_MS = 500  -- How long pen must be held still (milliseconds)
 local COLOR_PICKER_TOLERANCE_PIXELS = 15  -- How many pixels pen can move while "still"
+
+-- While dragging across text, the selection catches up with the pen this often.
+-- The pen reports far faster than an e-ink screen can follow.
+local EXTEND_INTERVAL_MS = 250
 
 -- Annotation grouping constants
 local GROUP_TIME_THRESHOLD_S = 10   -- seconds between strokes to be grouped
@@ -136,6 +172,17 @@ local Pencil = InputContainer:extend{
     -- Side button state
     side_button_down = false,
     side_button_used_for_highlight = false,  -- Track if button was used during a stroke
+    side_end_hold_ms = SideModes.END_HOLD_MS,  -- Pen at rest this long ends a selection with the panel
+    side_mode = SideModes.HIGHLIGHT,  -- What side button + drag does (lib/sidemodes.lua)
+    side_contact = false,  -- The pen is held still with the side button (see trackSideHold)
+    end_hold = false,  -- Where and since when the pen rests at the end of a selection
+    extend_pending = false,  -- Where the pen is, until the selection catches up
+    extend_timer = false,
+    extended_at = false,
+    swallow_contact = false,  -- Ignore this contact until the pen lifts
+
+    -- Canvas of the handwritten note being written (lib/handnotes.lua)
+    note_canvas = false,
 
     -- Color picker state (triggered by holding pen within 5 pixels for 5 seconds)
     color_picker_start_x = nil,  -- Initial X position when pen touched down
@@ -147,6 +194,10 @@ local Pencil = InputContainer:extend{
     -- Available colors for the pen (initialized in init() with actual Blitbuffer colors)
     available_colors = {},
 }
+
+-- Side button modes and handwritten notes live in files of their own.
+for name, method in pairs(SideButton) do Pencil[name] = method end
+for name, method in pairs(HandNotes) do Pencil[name] = method end
 
 function Pencil:init()
     -- CRITICAL: Add plugin to ReaderUI widget tree so it receives ALL key events
@@ -163,7 +214,8 @@ function Pencil:init()
     self.undo_stack = {}
 
     -- Initialize highlighter color (yellow)
-    self.tool_settings[TOOL_HIGHLIGHTER].color = Blitbuffer.Color8(0xDD)  -- Light gray for e-ink
+    self.tool_settings[TOOL_HIGHLIGHTER].color = Blitbuffer.Color8(LEGACY_HIGHLIGHT_GRAY)  -- Light gray for e-ink
+    self.tool_settings[TOOL_HIGHLIGHTER].color_name = "Highlight"
 
     -- Calculate gray value from highlight_lighten_factor setting
     local lighten_factor = G_reader_settings:readSetting("highlight_lighten_factor") or 0.2
@@ -182,6 +234,18 @@ function Pencil:init()
         { name = "Purple", color = Blitbuffer.ColorRGB32(0xEE, 0x00, 0xFF, 0xFF) },
         { name = "Gray", color = Blitbuffer.Color8(gray_value) },
     }
+
+    -- Colors offered for the highlighter ("Marker") in the tool box: the light
+    -- ones from the pen palette, plus the classic light gray it always used.
+    self.highlight_colors = { { name = "Highlight", color = Blitbuffer.Color8(LEGACY_HIGHLIGHT_GRAY) } }
+    for _, wanted in ipairs({ "Yellow", "Orange", "Olive", "Cyan" }) do
+        for _, info in ipairs(self.available_colors) do
+            if info.name == wanted then
+                table.insert(self.highlight_colors, info)
+                break
+            end
+        end
+    end
 
     -- Available pen widths for the optional experimental width picker.
     -- Gated by self.experimental_pen_width; see loadSettings().
@@ -247,6 +311,30 @@ function Pencil:init()
         title = _("Pencil: select eraser"),
         reader = true,
     })
+    Dispatcher:registerAction("pencil_select_highlighter", {
+        category = "none",
+        event = "PencilSelectHighlighter",
+        title = _("Pencil: select highlighter"),
+        reader = true,
+    })
+    Dispatcher:registerAction("pencil_swap_tool", {
+        category = "none",
+        event = "PencilSwapTool",
+        title = _("Pencil: swap to previous tool"),
+        reader = true,
+    })
+    Dispatcher:registerAction("pencil_open_toolbox", {
+        category = "none",
+        event = "PencilOpenToolBox",
+        title = _("Pencil: open tool box"),
+        reader = true,
+    })
+    Dispatcher:registerAction("pencil_side_button_panel", {
+        category = "none",
+        event = "PencilSideButtonPanel",
+        title = _("Pencil: choose side button mode"),
+        reader = true,
+    })
     Dispatcher:registerAction("pencil_undo", {
         category = "none",
         event = "PencilUndo",
@@ -264,24 +352,25 @@ function Pencil:init()
     -- pencil bookmarks open the saved image.
     self:installBookmarkHook()
 
+    -- Handwritten notes open where KOReader opens typed ones
+    self:setActiveForNotes(true)
+    self:installNoteHooks()
+    self:addHandNoteButton()
+
     logger.info("Pencil: initialized, enabled =", self:isEnabled(), "tool =", self.current_tool, "strokes =", #self.strokes)
 end
 
 -- Dispatcher event handlers (for custom gesture mapping)
 function Pencil:onPencilToggleTool()
-    if self.current_tool == TOOL_ERASER then
-        self.current_tool = TOOL_PEN
-    else
-        self.current_tool = TOOL_ERASER
-    end
-    local display_name = self.current_tool == TOOL_PEN and _("pencil") or _("eraser")
-    self:showToast(T(_("Tool: %1"), display_name), true)
+    self:togglePenEraser(true)
     return true
 end
 
 function Pencil:onPencilToggleEnabled()
     local enabled = self:isEnabled()
     self:setEnabled(not enabled)
+    self:closeToolBox()
+    self:closeSideModePicker()
     if self:isEnabled() then
         self:setupPenInput()
         UIManager:show(InfoMessage:new{
@@ -299,14 +388,49 @@ function Pencil:onPencilToggleEnabled()
 end
 
 function Pencil:onPencilSelectPen()
-    self.current_tool = TOOL_PEN
+    self:switchTool({ tool = TOOL_PEN })
     self:showToast(_("Pencil tool: pencil"), true)
     return true
 end
 
 function Pencil:onPencilSelectEraser()
-    self.current_tool = TOOL_ERASER
+    self:switchTool({ tool = TOOL_ERASER })
     self:showToast(_("Eraser selected"), true)
+    return true
+end
+
+function Pencil:onPencilSelectHighlighter()
+    self:switchTool({ tool = TOOL_HIGHLIGHTER })
+    self:showToast(_("Tool: highlighter"), true)
+    return true
+end
+
+-- Flip between the tool in hand and the one before it (pen <-> marker, a red
+-- pen <-> a black pen, ...): one gesture, no menu.
+function Pencil:onPencilSwapTool()
+    if not self.prev_tool_state then
+        self:showToast(_("No previous tool yet"), true)
+        return true
+    end
+    local new, prev = Toolset.swap(self:getToolState(), self.prev_tool_state)
+    self:applyToolState(new)
+    self.prev_tool_state = prev
+    self:saveSettings()
+    self:showToast(T(_("Tool: %1"), toolDisplayName(self.current_tool)), true)
+    return true
+end
+
+function Pencil:onPencilOpenToolBox()
+    if not self:isEnabled() then
+        self:showToast(_("Enable Pencil first"), true)
+        return true
+    end
+    self:showToolBox()
+    return true
+end
+
+function Pencil:onPencilSideButtonPanel()
+    self:showSideModePicker()
     return true
 end
 
@@ -379,6 +503,25 @@ function Pencil:routeStylusSlot(input, slot)
             tostring(self.eraser_button_active)))
     end
 
+    -- A handwritten note is being written: the canvas takes the pen.
+    if self.note_canvas then
+        local x, y
+        if slot.x and slot.y then x, y = self:transformCoordinates(slot.x, slot.y) end
+        local held_as = "pen"
+        if self:isSideButtonTool(slot.tool) then
+            held_as = TOOL_HIGHLIGHTER
+        elseif slot.tool == TOOL_TYPE_ERASER or slot.tool == TOOL_TYPE_HIGHLIGHTER then
+            held_as = TOOL_ERASER
+        end
+        return self.note_canvas:handlePen(slot.id ~= nil and slot.id >= 0, x, y, held_as)
+    end
+
+    -- The rest of a contact that opened the side button panel.
+    if self.swallow_contact then
+        if not slot.id or slot.id < 0 then self.swallow_contact = nil end
+        return true
+    end
+
     -- Leave new contacts to a menu or overlay on top of the reader. A contact
     -- that started on the page is still followed to its lift if an overlay
     -- opens meanwhile, like the color picker shown while the pen is held
@@ -438,22 +581,43 @@ function Pencil:routeStylusSlot(input, slot)
         return true
     end
 
-    -- Native text-highlight path: runs before any draw/stroke logic.
-    -- When input.lua has promoted slot.tool to HIGHLIGHTER (side button held),
+    -- Native text-selection path: runs before any draw/stroke logic.
+    -- When input.lua has promoted slot.tool for the side button being held,
     -- route pen events through KOReader's ReaderHighlight instead of creating
     -- a freehand stroke. Sticky: once we enter, we stay until pen lift even
     -- if the side button is released mid-drag.
-    if self.experimental_text_highlight
-            and (slot.tool == TOOL_TYPE_HIGHLIGHTER or self.highlighting) then
+    if self.highlighting
+            or (self:isSideButtonTool(slot.tool) and self:sideButtonSelectsText()) then
         local current_slot_id = slot.id or -1
         -- Mark the side button as used so its release isn't treated as a
         -- quick press (which would toggle to the eraser).
         self.side_button_used_for_highlight = true
         if current_slot_id >= 0 and not self.highlighting then
             self:startTextHighlight(slot.x or 0, slot.y or 0)
+            if self.highlighting then
+                self.pen_x, self.pen_y = self:transformCoordinates(slot.x or 0, slot.y or 0)
+                self:trackSideHold(self.pen_x, self.pen_y)
+            end
         elseif current_slot_id >= 0 and self.highlighting then
-            self:extendTextHighlight(slot.x or 0, slot.y or 0)
+            -- A pen held still wobbles a little. Until it has moved far
+            -- enough to be a drag, it's a hold (or a tap on one word).
+            if self.side_contact and slot.x and slot.y then
+                local x, y = self:transformCoordinates(slot.x, slot.y)
+                if math.abs(x - self.color_picker_start_x) > COLOR_PICKER_TOLERANCE_PIXELS
+                        or math.abs(y - self.color_picker_start_y) > COLOR_PICKER_TOLERANCE_PIXELS then
+                    self:cancelColorPickerTimer()
+                end
+            end
+            if not self.side_contact then
+                self:queueTextHighlight(slot.x or 0, slot.y or 0)
+                if slot.x and slot.y then
+                    self:trackEndHold(self:transformCoordinates(slot.x, slot.y))
+                end
+            end
         elseif current_slot_id < 0 and self.highlighting then
+            self:cancelColorPickerTimer()
+            self:cancelEndHold()
+            self:flushTextHighlight(true)
             self:finishTextHighlight()
         end
         return true
@@ -574,7 +738,9 @@ function Pencil:routeStylusSlot(input, slot)
             -- avoids an UIManager:scheduleIn closure allocation on every
             -- pen-down — real GC pressure on the A53 during multi-second
             -- strokes.
-            if self.experimental_color_picker or self.experimental_pen_width then
+            if self:isSideButtonTool(slot.tool) or self.side_button_down then
+                self:trackSideHold(x, y)
+            elseif self.experimental_color_picker or self.experimental_pen_width or self.tool_box_hold then
                 self.color_picker_start_x = x
                 self.color_picker_start_y = y
                 self.color_picker_start_time = time.now()
@@ -788,7 +954,10 @@ end
 -- self.view.highlight.temp[page] and inversion-paints each sbox. All we
 -- have to do is populate that table with our current sboxes, then
 -- setDirty so a repaint runs.
-function Pencil:_paintTempSelection()
+--
+-- `changed_only`: refresh just the lines that differ from the last preview. An
+-- e-ink screen takes far longer over a whole page.
+function Pencil:_paintTempSelection(changed_only)
     if not (self.ui and self.ui.view and self.ui.view.highlight and self.ui.highlight) then
         return
     end
@@ -796,12 +965,19 @@ function Pencil:_paintTempSelection()
     local temp = self.ui.view.highlight.temp
     -- Reset any previous frame's temp entries so stale sboxes from earlier
     -- in the drag don't linger after the selection shrinks.
+    local page_key = rh.hold_pos and rh.hold_pos.page or 1
+    local shown = temp[page_key]
+    local boxes = rh.selected_text and rh.selected_text.sboxes
     for k in pairs(temp) do temp[k] = nil end
-    if rh.selected_text and rh.selected_text.sboxes and #rh.selected_text.sboxes > 0 then
-        local page_key = rh.hold_pos and rh.hold_pos.page or 1
-        temp[page_key] = rh.selected_text.sboxes
+    if boxes and #boxes > 0 then
+        temp[page_key] = boxes
     end
-    UIManager:setDirty(self.ui.dialog or self.ui.view, "ui")
+    local region
+    if changed_only and boxes then
+        region = self:changedSelectionRegion(page_key, shown or {}, boxes)
+        if not region then return end -- nothing on screen changes
+    end
+    UIManager:setDirty(self.ui.dialog or self.ui.view, "ui", region)
 end
 
 -- Clear the in-progress selection preview. Called on pen lift before we
@@ -833,6 +1009,9 @@ function Pencil:startTextHighlight(raw_x, raw_y)
     if not page_pos then return end  -- Tap outside any page area
 
     local rh = self.ui.highlight
+    -- A closing dialog may be about to clear the previous selection, which
+    -- would take this one with it.
+    if rh.clear_id then rh:clear() end
     rh.hold_pos = page_pos
 
     local ok, word = pcall(self.ui.document.getWordFromPosition, self.ui.document, page_pos)
@@ -852,6 +1031,8 @@ function Pencil:startTextHighlight(raw_x, raw_y)
     rh.selected_text_start_xpointer = ok and word and word.pos0 or nil
     rh.allow_hold_pan_corner_scroll = false
     rh.was_in_some_corner = nil
+    -- Until the pen moves, as for a finger (see applySelectionMode).
+    rh.is_word_selection = self:getSelectionMode() == SideModes.SELECT
 
     self.highlighting = true
     -- Prevent the drawing-path pen-down branch from also firing on subsequent
@@ -859,7 +1040,65 @@ function Pencil:startTextHighlight(raw_x, raw_y)
     self.pen_down = true
 
     -- Show the first-word preview immediately.
-    self:_paintTempSelection()
+    self:_paintTempSelection(true)
+end
+
+-- The part of the screen covering the lines that differ between two lists of
+-- selection boxes, or nil if none do.
+function Pencil:changedSelectionRegion(page, old, new)
+    local function key(box) return table.concat({ box.x, box.y, box.w, box.h }, ",") end
+    local in_old, in_new = {}, {}
+    for _i, box in ipairs(old) do in_old[key(box)] = true end
+    for _i, box in ipairs(new) do in_new[key(box)] = true end
+    local x0, y0, x1, y1
+    local function add(boxes, others)
+        for _i, box in ipairs(boxes) do
+            -- PDF boxes are in page coordinates; nil when off the screen
+            local rect = not others[key(box)] and self.ui.view:pageToScreenTransform(page, box)
+            if rect then
+                x0 = math.min(x0 or rect.x, rect.x)
+                y0 = math.min(y0 or rect.y, rect.y)
+                x1 = math.max(x1 or 0, rect.x + rect.w)
+                y1 = math.max(y1 or 0, rect.y + rect.h)
+            end
+        end
+    end
+    add(old, in_new)
+    add(new, in_old)
+    if not x0 then return nil end
+    local pad = 4 -- the document's own selection can be slightly larger
+    x0, y0 = math.max(0, math.floor(x0) - pad), math.max(0, math.floor(y0) - pad)
+    x1 = math.min(Screen:getWidth(), math.ceil(x1) + pad)
+    y1 = math.min(Screen:getHeight(), math.ceil(y1) + pad)
+    if x1 <= x0 or y1 <= y0 then return nil end
+    return Geom:new{ x = x0, y = y0, w = x1 - x0, h = y1 - y0 }
+end
+
+-- Is the pen where ReaderHighlight:onHoldPan may scroll an EPUB on? That's the
+-- outer eighth of the screen both ways. Which corners count depends on the
+-- reading direction; it sorts that out.
+function Pencil:isInScrollCorner(x, y)
+    local rh = self.ui.highlight
+    if not (self.ui.rolling and rh.allow_corner_scroll) then return false end
+    if rh.was_in_some_corner then return true end -- it needs to see the pen leave
+    local w = rh.screen_w or Screen:getWidth()
+    local h = rh.screen_h or Screen:getHeight()
+    return (x < w / 8 or x > w * 7 / 8) and (y < h / 8 or y > h * 7 / 8)
+end
+
+-- What a selection looks like on screen: its text, and where it starts and
+-- ends (the page can scroll under it).
+local function selectionKey(selected)
+    if not selected then return "" end
+    local key = { tostring(selected.text) }
+    local boxes = selected.sboxes
+    if type(boxes) == "table" and #boxes > 0 then
+        for _i, box in ipairs({ boxes[1], boxes[#boxes] }) do
+            key[#key + 1] = string.format("%s,%s,%s,%s", tostring(box.x), tostring(box.y),
+                tostring(box.w), tostring(box.h))
+        end
+    end
+    return table.concat(key, "|")
 end
 
 -- Extend the active text-highlight selection to a new raw stylus position.
@@ -873,21 +1112,38 @@ function Pencil:extendTextHighlight(raw_x, raw_y)
 
     local screen_x, screen_y = self:transformCoordinates(raw_x, raw_y)
 
-    -- Let ReaderHighlight extend the selection as it does for a finger
-    -- long-press drag. In EPUBs, that scrolls on to the next page when the
-    -- pen goes into the bottom right corner (back at the top left), so a
-    -- highlight can cross pages. Lifting undoes the scroll (rh:clear() in
-    -- finishTextHighlight). It returns false when long-press is set to "Do
-    -- nothing"; we still highlight then, within the page.
-    local ok_pan, handled = pcall(rh.onHoldPan, rh, nil,
-        { pos = Geom:new{ x = screen_x, y = screen_y, w = 0, h = 0 } })
-    if not ok_pan then
-        logger.warn("Pencil: onHoldPan failed:", tostring(handled))
-    elseif handled ~= false then
-        self:_paintTempSelection()
-        return
+    -- In the corners of an EPUB page, let ReaderHighlight extend the selection
+    -- as it does for a finger long-press drag: that scrolls on to the next page
+    -- in the bottom right corner (back at the top left), so a highlight can
+    -- cross pages. Lifting undoes the scroll (rh:clear() in finishTextHighlight).
+    -- Elsewhere we do it ourselves, as onHoldPan refreshes the whole page each
+    -- time. It returns false when long-press is set to "Do nothing"; we still
+    -- highlight then, within the page.
+    if self:isInScrollCorner(screen_x, screen_y) then
+        local before = selectionKey(rh.selected_text)
+        local ok_pan, handled = pcall(rh.onHoldPan, rh, nil,
+            { pos = Geom:new{ x = screen_x, y = screen_y, w = 0, h = 0 } })
+        if not ok_pan then
+            logger.warn("Pencil: onHoldPan failed:", tostring(handled))
+        elseif handled ~= false then
+            if selectionKey(rh.selected_text) ~= before then
+                self:_paintTempSelection()
+            end
+            return
+        end
+    else
+        -- Coming from outside a corner, the next one scrolls.
+        rh.allow_hold_pan_corner_scroll = true
     end
 
+    if self.ui.paging then
+        -- Off the page: keep what's selected.
+        local area = self.ui.view:getScreenPageArea(rh.hold_pos.page)
+        if area and (screen_x < area.x or screen_x > area.x + area.w
+                or screen_y < area.y or screen_y > area.y + area.h) then
+            return
+        end
+    end
     local page_pos = self.ui.view:screenToPageTransform({ x = screen_x, y = screen_y })
     if not page_pos then return end
     rh.holdpan_pos = page_pos
@@ -898,14 +1154,54 @@ function Pencil:extendTextHighlight(raw_x, raw_y)
                                self.ui.document, rh.hold_pos, rh.holdpan_pos)
     if ok and selected and selected.pos0 and selected.pos1 then
         rh.selected_text = selected
-        -- Repaint preview with the new sboxes.
-        self:_paintTempSelection()
+        rh.is_word_selection = false
+        rh.selected_text_start_xpointer = rh.selected_text_start_xpointer or selected.pos0
+        self:_paintTempSelection(true)
     end
+end
+
+-- Extend the selection to a raw pen position, now or shortly. Only the latest
+-- position counts: those the pen passed meanwhile are skipped, so the
+-- selection never trails behind working through old ones.
+function Pencil:queueTextHighlight(raw_x, raw_y)
+    self.extend_pending = { x = raw_x, y = raw_y }
+    if not self.extended_at or time.to_ms(time.now() - self.extended_at) >= EXTEND_INTERVAL_MS then
+        self:flushTextHighlight()
+    elseif not self.extend_timer then
+        local timer
+        timer = function()
+            if self.extend_timer ~= timer then return end
+            self.extend_timer = nil
+            self:flushTextHighlight()
+        end
+        self.extend_timer = timer
+        UIManager:scheduleIn(EXTEND_INTERVAL_MS / 1000, timer)
+    end
+end
+
+-- Bring the selection up to the pen. `final`: the pen is done.
+function Pencil:flushTextHighlight(final)
+    if self.extend_timer then
+        UIManager:unschedule(self.extend_timer)
+        self.extend_timer = nil
+    end
+    local point = self.extend_pending
+    self.extend_pending = nil
+    if point and self.highlighting then
+        local rh = self.ui and self.ui.highlight
+        if final and rh and not rh.was_in_some_corner then
+            -- Ending in a page corner: select up to there, don't scroll on.
+            rh.allow_hold_pan_corner_scroll = false
+        end
+        self:extendTextHighlight(point.x, point.y)
+        self.extended_at = time.now()
+    end
+    if final then self.extended_at = nil end
 end
 
 -- Persist the current selection as a KOReader highlight annotation and reset.
 -- Called on slot.id transitioning to -1 (pen lift) while self.highlighting.
-function Pencil:finishTextHighlight()
+function Pencil:finishTextHighlight(chosen_mode)
     local rh = self.ui and self.ui.highlight
     local has_selection = rh and rh.selected_text
         and rh.selected_text.pos0 and rh.selected_text.pos1
@@ -914,17 +1210,19 @@ function Pencil:finishTextHighlight()
     -- path (drawSavedHighlight) will take over on the next frame.
     self:_clearTempSelection()
 
+    local keep_selection = false
     if has_selection then
-        -- saveHighlight(false) builds the annotation item from self.selected_text
-        -- and calls self.ui.annotation:addItem(item) internally, handling the
-        -- PDF/EPUB item-shape difference. It emits AnnotationsModified itself,
-        -- so we do NOT emit a second one here — a userpatch may further wrap
-        -- this call to prompt for color, but that's not the plugin's concern.
-        local ok, err = pcall(rh.saveHighlight, rh, false)
-        if not ok then
-            logger.warn("Pencil: saveHighlight failed:", tostring(err))
+        local mode = chosen_mode or self:getSelectionMode()
+        -- PDFs show the selection through the preview we just cleared.
+        if mode == SideModes.SELECT and self.ui.paging and rh.hold_pos then
+            self.ui.view.highlight.temp[rh.hold_pos.page] = rh.selected_text.sboxes
         end
+        keep_selection = self:applySelectionMode(mode)
     end
+
+    self.highlighting = false
+    self.pen_down = false
+    if keep_selection then return end
 
     -- Stop the long-hold timer onHoldPan starts; we don't show its menu.
     if rh and rh._resetHoldTimer then
@@ -933,9 +1231,6 @@ function Pencil:finishTextHighlight()
     if rh and rh.clear then
         pcall(rh.clear, rh)
     end
-
-    self.highlighting = false
-    self.pen_down = false
 end
 
 -- Find the index in self.ui.annotation.annotations of a saved text highlight
@@ -1000,8 +1295,10 @@ function Pencil:eraseHighlightAtScreenPos(screen_x, screen_y)
     if not (self.ui and self.ui.bookmark and self.ui.bookmark.removeItemByIndex) then
         return false
     end
+    local item = self.ui.annotation.annotations[index]
     local ok = pcall(self.ui.bookmark.removeItemByIndex, self.ui.bookmark, index)
     if ok then
+        table.insert(self.undo_stack, { type = "delete_highlight", item = item })
         UIManager:setDirty(self.ui.dialog or self.ui.view, "ui")
     end
     return ok
@@ -1086,14 +1383,36 @@ function Pencil:loadSettings()
     -- Load pen width if previously chosen via the experimental width picker.
     -- Validated against available_widths so a malformed settings file can't
     -- inject arbitrary widths.
+    -- Whole pixels within sane bounds, so a malformed settings file can't
+    -- inject an arbitrary width. (Saved presets can use widths outside the
+    -- picker's four, so this is a range check, not a list lookup.)
     local saved_width = settings.pen_width
-    if saved_width then
-        for _, w in ipairs(self.available_widths) do
-            if w.width == saved_width then
-                self.tool_settings[TOOL_PEN].width = saved_width
-                break
-            end
-        end
+    if Toolset.isValidWidth(saved_width) then
+        self.tool_settings[TOOL_PEN].width = saved_width
+    end
+
+    -- Side button: what it does, and the highlight color of each mode
+    self.side_mode = SideModes.normalizeMode(settings.side_mode)
+    self.side_colors = SideModes.normalizeColors(settings.side_colors)
+    self.side_end_hold_ms = SideModes.normalizeEndHold(settings.side_end_hold_ms)
+
+    -- Quick tool box
+    self.valid_color_names = {}
+    for _, info in ipairs(self.available_colors) do self.valid_color_names[info.name] = true end
+    for _, info in ipairs(self.highlight_colors) do self.valid_color_names[info.name] = true end
+    self.tool_box_hold = settings.tool_box_hold or false
+    self.tool_presets = Toolset.normalize(settings.tool_presets, self.valid_color_names)
+    local hl_color = settings.highlighter_color_name
+        and self:findColor(TOOL_HIGHLIGHTER, settings.highlighter_color_name)
+    if hl_color then
+        self.tool_settings[TOOL_HIGHLIGHTER].color = hl_color
+        self.tool_settings[TOOL_HIGHLIGHTER].color_name = settings.highlighter_color_name
+    end
+    if Toolset.isValidWidth(settings.highlighter_width) then
+        self.tool_settings[TOOL_HIGHLIGHTER].width = settings.highlighter_width
+    end
+    if Toolset.isValidWidth(settings.eraser_width) then
+        self.tool_settings[TOOL_ERASER].width = settings.eraser_width
     end
 end
 
@@ -1108,17 +1427,24 @@ function Pencil:saveSettings()
         pen_color_name = self.tool_settings[TOOL_PEN].color_name,
         swap_eraser_and_highlighter = self.swap_eraser_and_highlighter,
         pen_width = self.tool_settings[TOOL_PEN].width,
+        side_mode = self.side_mode,
+        side_colors = self.side_colors,
+        -- only if changed, so that a new default applies
+        side_end_hold_ms = self.side_end_hold_ms ~= SideModes.END_HOLD_MS and self.side_end_hold_ms or nil,
+        tool_box_hold = self.tool_box_hold,
+        tool_presets = self.tool_presets,
+        highlighter_color_name = self.tool_settings[TOOL_HIGHLIGHTER].color_name,
+        highlighter_width = self.tool_settings[TOOL_HIGHLIGHTER].width,
+        eraser_width = self.tool_settings[TOOL_ERASER].width,
     })
 end
 
 -- Set current tool
 function Pencil:setTool(tool)
-    self.current_tool = tool
-    self:saveSettings()
+    self:switchTool({ tool = tool })
     -- Show visual feedback with proper display name
-    local display_name = tool == TOOL_PEN and _("pencil") or _("eraser")
     UIManager:show(InfoMessage:new{
-        text = T(_("Tool: %1"), display_name),
+        text = T(_("Tool: %1"), toolDisplayName(tool)),
         timeout = 1,
     })
 end
@@ -1188,9 +1514,10 @@ function Pencil:addToMainMenu(menu_items)
                 end,
                 separator = true,
             },
+            self:genSideButtonMenu(),
             {
                 text = _("Tool"),
-                help_text = _("Select pencil or eraser."),
+                help_text = _("Select pencil, highlighter or eraser."),
                 sub_item_table = {
                     {
                         text = _("Pencil"),
@@ -1202,12 +1529,56 @@ function Pencil:addToMainMenu(menu_items)
                         end,
                     },
                     {
+                        text = _("Highlighter"),
+                        checked_func = function()
+                            return self.current_tool == TOOL_HIGHLIGHTER
+                        end,
+                        callback = function()
+                            self:setTool(TOOL_HIGHLIGHTER)
+                        end,
+                    },
+                    {
                         text = _("Eraser"),
                         checked_func = function()
                             return self.current_tool == TOOL_ERASER
                         end,
                         callback = function()
                             self:setTool(TOOL_ERASER)
+                        end,
+                    },
+                },
+            },
+            {
+                text = _("Tool box"),
+                help_text = _("A small panel to switch tool, preset, color, width and eraser size without leaving the page."),
+                sub_item_table = {
+                    {
+                        text = _("Open tool box"),
+                        callback = function()
+                            -- after the menu has closed, so it isn't painted over
+                            UIManager:scheduleIn(0.2, function() self:onPencilOpenToolBox() end)
+                        end,
+                        enabled_func = function()
+                            return self:isEnabled()
+                        end,
+                    },
+                    {
+                        text = _("Open by holding the pen still"),
+                        help_text = _("Hold the pen still on the page for half a second to open the tool box. Takes the place of the experimental color picker. Off by default, so pausing while you write doesn't open it."),
+                        checked_func = function()
+                            return self.tool_box_hold
+                        end,
+                        callback = function()
+                            self.tool_box_hold = not self.tool_box_hold
+                            self:saveSettings()
+                        end,
+                    },
+                    {
+                        text = _("Reset saved tools"),
+                        help_text = _("Put the preset row back to the default pens and markers."),
+                        callback = function()
+                            self.tool_presets = Toolset.normalize(nil, self.valid_color_names)
+                            self:saveSettings()
                         end,
                     },
                 },
@@ -1503,22 +1874,23 @@ function Pencil:onStylusButtonRelease()
 end
 
 -- Toggle between pen and eraser
-function Pencil:togglePenEraser()
+-- Coming back from the eraser returns to the drawing tool it was picked from
+-- (pencil or highlighter), not always the pencil.
+function Pencil:togglePenEraser(from_gesture)
     local old_tool = self.current_tool
     local new_tool
     if self.current_tool == TOOL_ERASER then
-        new_tool = TOOL_PEN
+        new_tool = self.tool_before_eraser or TOOL_PEN
     else
+        self.tool_before_eraser = self.current_tool
         new_tool = TOOL_ERASER
     end
 
-    self.current_tool = new_tool
-    self:saveSettings()
+    self:switchTool({ tool = new_tool })
     logger.dbg("Pencil: toggled from", old_tool, "to", new_tool)
 
     -- Show brief visual feedback
-    local display_name = new_tool == TOOL_PEN and _("pencil") or _("eraser")
-    self:showToast(T(_("Tool: %1"), display_name))
+    self:showToast(T(_("Tool: %1"), toolDisplayName(new_tool)), from_gesture)
 end
 
 -- Handle stylus button and tool events
@@ -1652,6 +2024,13 @@ function Pencil:undoLastStroke()
         self:refreshDogear()
         self:saveStrokes()
         UIManager:setDirty(self.view, "ui")
+    elseif last_action.type == "delete_highlight" then
+        -- Put an erased text highlight back, with its note
+        local item = last_action.item
+        local index = self.ui.annotation:addItem(item)
+        local kind = item.note and "nb_notes_added" or "nb_highlights_added"
+        self.ui:handleEvent(Event:new("AnnotationsModified", { item, [kind] = 1, index_modified = index }))
+        UIManager:setDirty(self.ui.dialog or self.view, "ui")
     end
 end
 
@@ -1967,6 +2346,7 @@ end
 
 -- Reset color picker tracking (called when pen moves too far)
 function Pencil:resetColorPickerTracking()
+    self.side_contact = nil
     self.color_picker_start_x = nil
     self.color_picker_start_y = nil
     self.color_picker_start_time = nil
@@ -1977,14 +2357,23 @@ function Pencil:checkColorPickerTrigger()
     -- Gated behind the two experimental flags. At least one must be on for
     -- the hold-pen-still gesture to produce anything; otherwise the pen
     -- stays on its last-saved color/width.
-    if not (self.experimental_color_picker or self.experimental_pen_width) then return end
+    -- With the side button held, it opens that button's own panel instead.
+    if not (self.side_contact or self.experimental_color_picker or self.experimental_pen_width
+            or self.tool_box_hold) then return end
     if not self.color_picker_start_time then return end
     if self.color_picker_showing then return end
 
     local elapsed_ms = time.to_ms(time.now() - self.color_picker_start_time)
     if elapsed_ms >= COLOR_PICKER_DELAY_MS then
-        -- Time elapsed without moving too far - show color picker
-        self:showColorPicker(self.pen_x, self.pen_y)
+        -- Time elapsed without moving too far - show the tool box (if it is
+        -- the chosen hold-still action) or the color picker
+        if self.side_contact then
+            self:showSideModePicker(self.pen_x, self.pen_y)
+        elseif self.tool_box_hold then
+            self:showToolBox(self.pen_x, self.pen_y)
+        else
+            self:showColorPicker(self.pen_x, self.pen_y)
+        end
         self:resetColorPickerTracking()
     end
 end
@@ -2416,13 +2805,7 @@ function Pencil:showColorPicker(x, y)
 
     -- Discard any current stroke that was made while holding still
     -- The user was holding still to trigger color picker, not intentionally drawing
-    if self.current_stroke then
-        self.current_stroke = nil
-        -- Repaint to remove the stroke from screen immediately
-        self.view:paintTo(Screen.bb, 0, 0)
-        self:paintTo(Screen.bb, 0, 0)
-        Screen:refreshUI(0, 0, Screen:getWidth(), Screen:getHeight())
-    end
+    self:discardCurrentStroke()
 
     self.color_picker_showing = true
 
@@ -2541,6 +2924,198 @@ function Pencil:setPenWidth(width)
     self.tool_settings[TOOL_PEN].width = width
     logger.info("Pencil: setPenWidth - width =", width)
     self:saveSettings()
+end
+
+------------------------------------------------------------------------------
+-- Tools and the quick tool box (widget: lib/toolbox.lua)
+--
+-- Nothing in this section runs while the pen is drawing. The stylus callback
+-- only reads tool_settings, exactly as before; the tool box is created when
+-- asked for and freed when closed.
+------------------------------------------------------------------------------
+
+-- Color by name in the palette a tool uses ("Highlight" only exists for the
+-- highlighter). Returns a Blitbuffer color or nil.
+function Pencil:findColor(tool, name)
+    local list = tool == TOOL_HIGHLIGHTER and self.highlight_colors or self.available_colors
+    for _, info in ipairs(list) do
+        if info.name == name then return info.color end
+    end
+    return nil
+end
+
+-- Color by name in either palette, for strokes loaded from disk.
+function Pencil:findColorByName(name)
+    return self:findColor(TOOL_PEN, name) or self:findColor(TOOL_HIGHLIGHTER, name)
+end
+
+-- The tool in hand as a plain table: { tool, color_name, width, eraser_width }.
+-- For the eraser, `width` is its size.
+function Pencil:getToolState()
+    local tool = self.current_tool
+    local eraser_width = self.tool_settings[TOOL_ERASER].width
+    if tool == TOOL_ERASER then
+        return { tool = tool, width = eraser_width, eraser_width = eraser_width }
+    end
+    local ts = self.tool_settings[tool] or self.tool_settings[TOOL_PEN]
+    return { tool = tool, color_name = ts.color_name, width = ts.width, eraser_width = eraser_width }
+end
+
+-- Make `st` the tool in hand. Only the fields it carries change: { tool = "pen" }
+-- picks the pen as it was last set, a preset also sets color and width. Does
+-- not save or announce anything.
+function Pencil:applyToolState(st)
+    if st.tool == TOOL_ERASER then
+        if Toolset.isValidWidth(st.width) then
+            self.tool_settings[TOOL_ERASER].width = st.width
+        end
+        self.current_tool = TOOL_ERASER
+        return
+    end
+    local ts = self.tool_settings[st.tool]
+    if not ts then return end
+    local color = st.color_name and self:findColor(st.tool, st.color_name)
+    if color then
+        ts.color, ts.color_name = color, st.color_name
+    end
+    if Toolset.isValidWidth(st.width) then
+        ts.width = st.width
+    end
+    self.current_tool = st.tool
+end
+
+-- Change tool, remembering the one before for "swap to previous tool".
+function Pencil:switchTool(st)
+    local before = self:getToolState()
+    self:applyToolState(st)
+    local after = self:getToolState()
+    self.prev_tool_state = Toolset.remember(before, after, self.prev_tool_state)
+    if not Toolset.same(before, after) then
+        self:saveSettings()
+    end
+end
+
+-- The plugin side of the tool box: everything the widget needs, nothing more.
+function Pencil:makeToolBoxProvider()
+    local plugin = self
+    return {
+        getState = function() return plugin:getToolState() end,
+        getPresets = function() return plugin.tool_presets end,
+        colorsFor = function(tool)
+            return tool == TOOL_HIGHLIGHTER and plugin.highlight_colors or plugin.available_colors
+        end,
+        colorFor = function(tool, name) return plugin:findColor(tool, name) end,
+        setTool = function(tool) plugin:switchTool({ tool = tool }) end,
+        setColor = function(name)
+            local tool = plugin.current_tool
+            if tool ~= TOOL_ERASER then
+                plugin:applyToolState({ tool = tool, color_name = name })
+                plugin:saveSettings()
+            end
+        end,
+        setWidth = function(width)
+            local tool = plugin.current_tool
+            if tool ~= TOOL_ERASER then
+                plugin:applyToolState({ tool = tool, width = width })
+                plugin:saveSettings()
+            end
+        end,
+        setEraserWidth = function(width)
+            if Toolset.isValidWidth(width) then
+                plugin.tool_settings[TOOL_ERASER].width = width
+                plugin:saveSettings()
+            end
+        end,
+        selectPreset = function(idx)
+            local p = plugin.tool_presets[idx]
+            if p then
+                plugin:switchTool({ tool = p.tool, color_name = p.color_name, width = p.width })
+            end
+        end,
+        -- store the tool in hand in slot idx (one past the end adds a slot)
+        savePreset = function(idx)
+            local st = plugin:getToolState()
+            if st.tool == TOOL_ERASER then return end
+            local stored = Toolset.store(plugin.tool_presets, idx,
+                { tool = st.tool, color_name = st.color_name, width = st.width },
+                plugin.valid_color_names)
+            if stored then plugin:saveSettings() end
+        end,
+        undo = function() plugin:undoLastStroke() end,
+        canUndo = function() return #plugin.undo_stack > 0 end,
+    }
+end
+
+-- The tool box widget class, loaded on first use. A failure to load it (say, a
+-- KOReader too old for a widget it uses) only loses the box, never the pen.
+function Pencil:loadToolBoxClass()
+    if self._ToolBoxClass == nil then
+        local ok, mod = pcall(require, "lib/toolbox")
+        if not ok then
+            local err = mod
+            ok, mod = pcall(require, "toolbox")
+            if not ok then logger.err("Pencil: tool box failed to load:", err) end
+        end
+        self._ToolBoxClass = ok and mod or false
+    end
+    return self._ToolBoxClass or nil
+end
+
+-- Take the dot a held-still pen left out of the in-progress stroke and off the
+-- screen. Repaints the page into the framebuffer, but refreshes only the dot.
+function Pencil:discardCurrentStroke()
+    local stroke = self.current_stroke
+    if not stroke then return end
+    self.current_stroke = nil
+    self.view:paintTo(Screen.bb, 0, 0)
+    self:paintTo(Screen.bb, 0, 0)
+    local bbox = PencilGeometry.computeStrokeBbox(stroke)
+    if bbox then
+        bbox = PencilGeometry.bboxExpand(bbox, math.floor((stroke.width or 3) / 2) + 4)
+        bbox = PencilGeometry.bboxClampToScreen(bbox, Screen:getWidth(), Screen:getHeight())
+        local w, h = bbox.x1 - bbox.x0, bbox.y1 - bbox.y0
+        if w > 0 and h > 0 then
+            Screen:refreshUI(bbox.x0, bbox.y0, w, h)
+            return
+        end
+    end
+    Screen:refreshUI(0, 0, Screen:getWidth(), Screen:getHeight())
+end
+
+-- Open the tool box near (x, y), or at the bottom of the screen without a point.
+-- `overrides` replaces functions of the provider (the note canvas has its own undo).
+function Pencil:showToolBox(x, y, overrides)
+    if self.tool_box_widget then return end
+    local ToolBox = self:loadToolBoxClass()
+    if not ToolBox then
+        self:showToast(_("The tool box could not be loaded."))
+        return
+    end
+    -- A hold-still leaves a dot in the stroke being drawn: that was not drawing
+    self:discardCurrentStroke()
+    -- Also keeps the hold-still check from opening a second box
+    self.color_picker_showing = true
+
+    local plugin = self
+    local provider = self:makeToolBoxProvider()
+    for name, func in pairs(overrides or {}) do provider[name] = func end
+    local box = ToolBox:new{
+        provider = provider,
+        anchor_x = x,
+        anchor_y = y,
+        on_close = function()
+            plugin.tool_box_widget = nil
+            plugin.color_picker_showing = false
+        end,
+    }
+    self.tool_box_widget = box
+    UIManager:show(box, "ui", box.dimen)
+end
+
+function Pencil:closeToolBox()
+    if self.tool_box_widget then
+        self.tool_box_widget:close()
+    end
 end
 
 -- Handle initial touch - fires IMMEDIATELY on first contact
@@ -4278,15 +4853,21 @@ local function moveDir(from, to)
     if all_ok then lfs.rmdir(from) end
     return all_ok or nil, "some files could not be moved"
 end
+Pencil.moveDir = moveDir
 
 -- Where this book's ink was saved before, if not where it belongs now: the
 -- path remembered in its metadata (set on every save), or otherwise any of the
 -- three places KOReader can keep a book's metadata.
 function Pencil:findPreviousStrokesFile(current)
+    return self:findPreviousSidecarEntry(current, STROKES_PATH_SETTING, "pencil_strokes.lua", "file")
+end
+
+-- The same for any file or folder (`mode`) we keep in the sidecar folder.
+function Pencil:findPreviousSidecarEntry(current, path_setting, name, mode)
     local settings = self.ui and self.ui.doc_settings
-    local remembered = settings and settings:readSetting(STROKES_PATH_SETTING)
+    local remembered = settings and settings:readSetting(path_setting)
     if type(remembered) == "string" and remembered ~= "" and remembered ~= current
-            and lfs.attributes(remembered, "mode") == "file" then
+            and lfs.attributes(remembered, "mode") == mode then
         return remembered
     end
     local doc_path = self.ui and self.ui.document and self.ui.document.file
@@ -4299,8 +4880,8 @@ function Pencil:findPreviousStrokesFile(current)
     for _, location in ipairs(locations) do
         local ok, dir = pcall(DocSettings.getSidecarDir, DocSettings, doc_path, location)
         if ok and type(dir) == "string" and dir ~= "" then
-            local candidate = dir .. "/pencil_strokes.lua"
-            if candidate ~= current and lfs.attributes(candidate, "mode") == "file" then
+            local candidate = dir .. "/" .. name
+            if candidate ~= current and lfs.attributes(candidate, "mode") == mode then
                 return candidate
             end
         end
@@ -4494,12 +5075,11 @@ function Pencil:strokeFromSaved(saved)
     -- Look up color from color_name
     local color = tool_settings.color
     if saved.color_name then
-        for _, color_info in ipairs(self.available_colors) do
-            if color_info.name == saved.color_name then
-                color = color_info.color
-                break
-            end
-        end
+        color = self:findColorByName(saved.color_name) or color
+    elseif tool == TOOL_HIGHLIGHTER then
+        -- Saved before highlighter colors had names: always the light gray, even
+        -- if the highlighter has since been set to another color.
+        color = Blitbuffer.Color8(LEGACY_HIGHLIGHT_GRAY)
     end
 
     -- Points: v4 stores a packed "x y ..." string in `p`; v3 and earlier store
@@ -4597,6 +5177,14 @@ function Pencil:onCloseDocument()
 
     -- Cancel any pending refresh
     self:cancelPendingRefresh()
+    self:closeToolBox()
+    self:closeSideModePicker()
+    if self.note_canvas then
+        self:commitOpenNote()
+        self.note_canvas:close()
+    end
+    self:purgeRemovedNotes()
+    self:setActiveForNotes(false)
     -- Drop any scheduled debounced save - we save unconditionally below.
     self:cancelPendingSave()
     self.dirty_groups = nil
@@ -4636,6 +5224,12 @@ function Pencil:onSuspend()
     -- pauses, so ink from the last moments before sleep may not be on disk.
     self:flushDeferredWork()
     self:flushPendingCaptures()
+    self:commitOpenNote()
+end
+
+-- KOReader is saving the book's metadata (also on a timer, if so configured)
+function Pencil:onSaveSettings()
+    self:commitOpenNote()
 end
 
 -- Handle reader ready (document fully loaded)
@@ -4652,6 +5246,8 @@ function Pencil:onReaderReady()
     end
     logger.info("Pencil: after loadStrokes, strokes count =", #self.strokes,
         "groups =", #self.annotation_groups)
+
+    self:migrateNotesIfNeeded()
 
     -- Sync annotation group bookmarks now that UI modules are ready
     self:syncAllBookmarks()
