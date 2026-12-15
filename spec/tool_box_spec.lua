@@ -36,7 +36,8 @@ local function loadPencil()
         "ui/widget/horizontalgroup", "ui/widget/horizontalspan",
         "ui/widget/verticalgroup", "ui/widget/verticalspan", "ui/size",
         "ui/widget/container/widgetcontainer", "libs/libkoreader-lfs", "ffi/util",
-        "dispatcher",
+        "dispatcher", "docsettings", "ui/event", "apps/reader/modules/readerhighlight",
+        "apps/reader/modules/readerbookmark",
     }
     for _, name in ipairs(stubbed) do package.loaded[name] = permissive() end
 

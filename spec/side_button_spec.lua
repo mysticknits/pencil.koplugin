@@ -17,7 +17,7 @@ local function make_stub()
 end
 
 local shown = {}
-local scheduled = {}
+local next_ticks, scheduled = {}, {}
 local clock = 0 -- milliseconds
 local refreshes = {}
 
@@ -37,6 +37,7 @@ local stubs = {
             table.insert(refreshes, { mode = mode, region = region })
         end,
         show = function(_, widget) table.insert(shown, widget) end,
+        nextTick = function(_, f) table.insert(next_ticks, f) end,
         scheduleIn = function(_, _, f) table.insert(scheduled, f) end,
         unschedule = function(_, f)
             for i = #scheduled, 1, -1 do
@@ -75,7 +76,7 @@ local loaders = package.loaders or package.searchers
 
 local function load_pencil()
     table.insert(loaders, 2, function(name)
-        if name == "lib/geometry" or name == "lib/toolset" then return nil end
+        if name:match("^lib/") then return nil end
         return function() return stubs[name] or make_stub() end
     end)
     local Pencil = dofile("pencil.koplugin/main.lua")
@@ -101,6 +102,7 @@ local function new_pencil(opts)
     p.isEnabled = function() return true end
     p.isOverlayActive = function() return false end
     p.saveSettings = function() end
+    p.transformCoordinates = function(_, x, y) return x, y end
     p.startTextHighlight = function(self) self.highlighting = true end
     p.extendTextHighlight = function() end
     p.finishTextHighlight = function(self) self.highlighting = false end
@@ -165,7 +167,14 @@ local function new_reader(opts)
             self.selected_text = { text = "two pages", pos0 = "start", pos1 = "next page" }
             return opts.hold_pan_result
         end,
-        saveHighlight = function() table.insert(calls, { "saveHighlight" }) end,
+        saveHighlight = function(self)
+            table.insert(calls, { "saveHighlight", self.selected_text.color })
+            return 7
+        end,
+        editNote = function(_, index, is_new) table.insert(calls, { "editNote", index, is_new }) end,
+        onHoldRelease = function(self)
+            table.insert(calls, { "onHoldRelease", self.is_word_selection })
+        end,
         _resetHoldTimer = function() end,
         clear = function() table.insert(calls, { "clear" }) end,
     }
@@ -196,8 +205,10 @@ local function new_reader(opts)
     return ui, rh, calls
 end
 
-local function new_highlighting_pencil(ui)
+local function new_highlighting_pencil(ui, opts)
     local p = setmetatable({ ui = ui, highlighting = false }, { __index = Pencil })
+    p.side_mode = opts and opts.mode
+    p.side_colors = opts and opts.colors or {}
     p.transformCoordinates = function(_, x, y) return x, y end
     return p
 end
@@ -281,30 +292,323 @@ describe("side button highlight across pages (real main.lua)", function()
         assert.are.equal("clear", calls[3][1])
         assert.is_false(p.highlighting)
     end)
+end)
 
-    it("skips the positions a fast pen passed, and ends where it lifted", function()
-        scheduled, clock = {}, 0
-        local ui, _, calls = new_reader({})
-        local p = new_pencil({ text_highlight = true })
-        p.startTextHighlight, p.extendTextHighlight, p.finishTextHighlight = nil, nil, nil
-        p.ui = ui
-        p.transformCoordinates = function(_, x, y) return x, y end
-        local function pen(id, x)
-            p:handleStylusSlot(nil, { id = id, x = x, y = 300, tool = TOOL_TYPE_HIGHLIGHTER })
-        end
-        pen(1, 100)
-        for x = 200, 1000, 10 do pen(1, x) end
-        assert.are.same({ { "extend", 200, 300 } }, calls) -- the rest wait
-        clock = 300
+local function run_next_ticks()
+    local due = next_ticks
+    next_ticks = {}
+    for _, f in ipairs(due) do f() end
+end
+
+-- Let time pass for whatever is scheduled (the 100 ms hold check).
+local function advance(ms)
+    local steps = math.ceil(ms / 100)
+    for _ = 1, steps do
+        clock = clock + 100
         local due = scheduled
         scheduled = {}
         for _, f in ipairs(due) do f() end
-        assert.are.same({ "extend", 1000, 300 }, calls[2])
-        pen(1, 1050)
-        pen(1, 1090)
-        pen(-1)
-        assert.are.same({ "extend", 1090, 300 }, calls[3])
-        assert.are.equal("saveHighlight", calls[4][1])
-        assert.are.equal(0, #scheduled)
+    end
+end
+
+describe("side button modes (real main.lua)", function()
+    local function drag(mode, opts)
+        opts = opts or {}
+        local ui, rh, calls = new_reader({})
+        rh.select_mode = opts.select_mode
+        local p = new_highlighting_pencil(ui, { mode = mode, colors = opts.colors })
+        p.side_button_down = true
+        p.editHandNote = function(_, index, o) table.insert(calls, { "editHandNote", index, o.is_new }) end
+        p:startTextHighlight(10, 20)
+        if not opts.tap then p:extendTextHighlight(300, 20) end
+        p:finishTextHighlight()
+        run_next_ticks()
+        local names = {}
+        for i, call in ipairs(calls) do names[i] = call[1] end
+        return calls, table.concat(names, " "), p, rh
+    end
+
+    before_each(function() next_ticks, scheduled, clock = {}, {}, 0 end)
+
+    it("Highlight saves and nothing else, in KOReader's color by default", function()
+        local calls, names = drag("highlight")
+        assert.are.equal("extend saveHighlight clear", names)
+        assert.is_nil(calls[2][2])
+    end)
+
+    it("Note saves, then opens KOReader's note editor as a new note", function()
+        local calls, names = drag("note", { colors = { note = "blue", highlight = "red" } })
+        assert.are.equal("extend saveHighlight clear editNote", names)
+        assert.are.equal("blue", calls[2][2])
+        assert.are.same({ "editNote", 7, true }, calls[4])
+    end)
+
+    it("Hand note saves in its own color, then opens the canvas", function()
+        local calls, names = drag("hand_note", { colors = { note = "blue", hand_note = "green" } })
+        assert.are.equal("extend saveHighlight clear editHandNote", names)
+        assert.are.equal("green", calls[2][2])
+        assert.are.same({ "editHandNote", 7, true }, calls[4])
+    end)
+
+    it("Select saves nothing and hands the selection to KOReader", function()
+        local _, names, _, rh = drag("select")
+        assert.are.equal("extend onHoldRelease", names)
+        assert.is_truthy(rh.selected_text)
+    end)
+
+    it("Select on one word is a word selection, as for a finger", function()
+        local calls = drag("select", { tap = true })
+        assert.are.same({ { "onHoldRelease", true } }, calls)
+    end)
+
+    it("finishes a selection started with KOReader's Select button, in any mode", function()
+        local _, names = drag("highlight", { select_mode = true })
+        assert.are.equal("extend onHoldRelease", names)
+    end)
+
+    it("doesn't leave the side button stuck when a dialog hides its release", function()
+        for _, mode in ipairs({ "note", "hand_note", "select" }) do
+            local _, _, p = drag(mode)
+            assert.is_false(p.side_button_down)
+            assert.is_false(p.highlighting)
+        end
+    end)
+
+    it("selects text in every mode but a marker Highlight", function()
+        local p = new_pencil({ text_highlight = false })
+        assert.is_false(p:sideButtonSelectsText())
+        p.side_mode = "note"
+        assert.is_true(p:sideButtonSelectsText())
+        p.side_mode = "highlight"
+        p.experimental_text_highlight = true
+        assert.is_true(p:sideButtonSelectsText())
+    end)
+
+    it("uses the other button when eraser and highlighter are swapped", function()
+        local p = new_pencil({ text_highlight = true })
+        p.swap_eraser_and_highlighter = true
+        assert.is_true(p:isSideButtonTool(2))
+        assert.is_false(p:isSideButtonTool(3))
+    end)
+
+    describe("holding the pen still", function()
+        local p, opened, extended, finished
+
+        before_each(function()
+            p = new_pencil({ text_highlight = true })
+            p.pen_down = false
+            opened, extended, finished = nil, 0, 0
+            p.startTextHighlight = function(self) self.highlighting = true; self.pen_down = true end
+            p.extendTextHighlight = function() extended = extended + 1 end
+            p.finishTextHighlight = function(self)
+                finished = finished + 1
+                self.highlighting = false
+                self.pen_down = false
+            end
+            p.discardCurrentStroke = function() end
+            p._clearTempSelection = function() end
+            p.ui = { highlight = {} }
+            p.view = {}
+            p.side_colors = {}
+            p.tool_settings = { highlighter = {} }
+            p.highlight_colors = {}
+            p.getSideModeColors = function() return {} end
+            p.loadModePickerClass = function()
+                return { new = function(_, o) opened = o; return o end }
+            end
+            p:onStylusButtonPress()
+        end)
+
+        local function pen(id, x) p:handleStylusSlot(nil, { id = id, x = x, y = 10, tool = TOOL_TYPE_HIGHLIGHTER }) end
+
+        it("opens the panel where the pen is, and highlights nothing", function()
+            pen(1, 100)
+            advance(300)
+            pen(1, 104) -- a wobble
+            assert.is_nil(opened)
+            advance(400)
+            assert.is_truthy(opened)
+            assert.are.equal(100, opened.anchor_x)
+            assert.is_false(p.highlighting)
+            pen(1, 300) -- still down, now over the panel
+            pen(-1)
+            assert.are.equal(0, extended)
+            assert.are.equal(0, finished)
+            p:onStylusButtonRelease()
+            assert.are.equal("pen", p.current_tool)
+        end)
+
+        it("doesn't open the panel once the pen is dragging", function()
+            pen(1, 100)
+            advance(200)
+            pen(1, 160)
+            advance(1000)
+            assert.is_nil(opened)
+            assert.are.equal(1, extended)
+            pen(-1)
+            assert.are.equal(1, finished)
+        end)
+
+        it("treats a quick tap as a highlight of one word", function()
+            pen(1, 100)
+            pen(-1)
+            advance(1000)
+            assert.is_nil(opened)
+            assert.are.equal(1, finished)
+        end)
+
+        it("opens the panel for the marker too", function()
+            p.experimental_text_highlight = false
+            p.startRawStroke = function() end
+            p.endRawStroke = function() end
+            p.cancelPendingRefresh = function() end
+            pen(1, 100)
+            advance(700)
+            assert.is_truthy(opened)
+            pen(-1)
+            assert.is_falsy(p.swallow_contact)
+        end)
+
+        it("remembers the mode and the color picked", function()
+            pen(1, 100)
+            advance(700)
+            opened.callback("note", "blue")
+            assert.are.equal("note", p.side_mode)
+            assert.are.same({ note = "blue" }, p.side_colors)
+        end)
+    end)
+
+    describe("holding the pen still at the end of a selection", function()
+        local p, rh, calls, opened
+
+        before_each(function()
+            opened = nil
+            local ui
+            ui, rh, calls = new_reader({})
+            p = new_highlighting_pencil(ui, { mode = "highlight", colors = { highlight = "yellow" } })
+            p.experimental_text_highlight = true
+            p.current_tool = "pen"
+            p.undo_stack = {}
+            p.input_debug_mode = false
+            p.eraser_button_active = false
+            p.swap_eraser_and_highlighter = false
+            p.pen_down = false
+            p.isEnabled = function() return true end
+            p.isOverlayActive = function() return false end
+            p.saveSettings = function() end
+            p.editHandNote = function(_, index) table.insert(calls, { "editHandNote", index }) end
+            p.getSideModeColors = function() return {} end
+            p.loadModePickerClass = function()
+                return { new = function(_, o)
+                    opened = o
+                    o.close = function(_, outcome) o.on_close(outcome) end
+                    return o
+                end }
+            end
+            p:onStylusButtonPress()
+        end)
+
+        local function pen(id, x) p:handleStylusSlot(nil, { id = id, x = x, y = 10, tool = TOOL_TYPE_HIGHLIGHTER }) end
+        local function names()
+            local o = {}
+            for _, call in ipairs(calls) do
+                if call[1] ~= "extend" and call[1] ~= "onHoldPan" then o[#o + 1] = call[1] end
+            end
+            return table.concat(o, " ")
+        end
+        local function select_and_hold()
+            pen(1, 100)
+            pen(1, 300)
+            advance(300)
+            pen(1, 306) -- a wobble
+            assert.is_nil(opened)
+            advance(1100)
+        end
+
+        it("opens the panel and keeps the selection, saving nothing yet", function()
+            select_and_hold()
+            assert.is_truthy(opened)
+            assert.are.equal(300, opened.anchor_x)
+            pen(1, 500) -- still down
+            pen(-1)
+            p:onStylusButtonRelease()
+            assert.are.equal("", names())
+            assert.is_truthy(rh.selected_text)
+            assert.are.equal("pen", p.current_tool)
+        end)
+
+        it("applies the choice to this selection only", function()
+            select_and_hold()
+            pen(-1)
+            opened:close("picked")
+            opened.callback("hand_note", "green")
+            run_next_ticks()
+            assert.are.equal("saveHighlight clear editHandNote", names())
+            assert.are.equal("green", rh.selected_text.color)
+            assert.are.equal("highlight", p.side_mode)
+            assert.are.same({ highlight = "yellow", hand_note = "green" }, p.side_colors)
+        end)
+
+        it("does the usual thing when the panel is tapped away", function()
+            select_and_hold()
+            pen(-1)
+            opened:close("dismissed")
+            assert.are.equal("saveHighlight clear", names())
+            assert.are.equal("yellow", rh.selected_text.color)
+        end)
+
+        it("drops the selection when the book closes under the panel", function()
+            select_and_hold()
+            p:closeSideModePicker()
+            assert.are.equal("clear", names())
+            assert.is_false(p.highlighting)
+        end)
+
+        it("doesn't open after a plain drag, or while the pen keeps moving", function()
+            pen(1, 100)
+            for x = 200, 1000, 100 do
+                pen(1, x)
+                advance(400)
+            end
+            assert.is_nil(opened)
+            pen(-1)
+            advance(2000)
+            assert.is_nil(opened)
+            assert.are.equal("saveHighlight clear", names())
+        end)
+
+        it("waits as long as the setting says", function()
+            p.side_end_hold_ms = 2500
+            pen(1, 100)
+            pen(1, 300)
+            advance(2300)
+            assert.is_nil(opened)
+            advance(300)
+            assert.is_truthy(opened)
+        end)
+
+        it("skips the positions a fast pen passed, and ends where it lifted", function()
+            pen(1, 100)
+            for x = 200, 1000, 10 do pen(1, x) end
+            assert.are.equal(1, #calls) -- the first; the rest wait
+            advance(300)
+            assert.are.same({ "extend", 1000, 10 }, calls[2])
+            pen(1, 1050)
+            pen(1, 1090)
+            pen(-1)
+            assert.are.same({ "extend", 1090, 10 }, calls[3])
+            assert.are.equal("saveHighlight clear", names())
+            advance(1000)
+            assert.are.equal(5, #calls)
+        end)
+
+        it("leaves page corners to KOReader's scrolling", function()
+            rh.was_in_some_corner = nil
+            pen(1, 100)
+            rh.onHoldPan = function(self) self.was_in_some_corner = true end
+            pen(1, 1200)
+            advance(2000)
+            assert.is_nil(opened)
+        end)
     end)
 end)
