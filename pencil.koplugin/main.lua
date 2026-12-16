@@ -56,6 +56,13 @@ local UNDERLINE_STILL_PIXELS = 10      -- Movement allowed while resting
 local UNDERLINE_MIN_LENGTH = 40        -- Shorter strokes are never underlines
 local UNDERLINE_MAX_SLOPE = 0.25       -- Max stroke height / width
 local UNDERLINE_SEARCH_PIXELS = 48     -- How far above the stroke to look for text
+local UNDERLINE_MAX_LINE_GAP = 120     -- Max vertical distance between grouped lines
+-- Colors KOReader can store for an underline. It has no black: a black pen
+-- becomes "gray", which KOReader draws as its dark gray underline.
+local UNDERLINE_COLORS = {
+    red = true, orange = true, yellow = true, green = true, olive = true,
+    cyan = true, blue = true, purple = true, gray = true,
+}
 
 -- Annotation grouping constants
 local GROUP_TIME_THRESHOLD_S = 10   -- seconds between strokes to be grouped
@@ -761,25 +768,6 @@ function Pencil:addRawPoint(x, y)
     end
 end
 
--- Refresh the screen area drawn since the last refresh, if any.
-function Pencil:refreshDirtyRegion()
-    local r = self.dirty_region
-    if not r then return end
-    -- Clamp to screen bounds
-    local rx = math.max(0, math.floor(r.x))
-    local ry = math.max(0, math.floor(r.y))
-    local rw = math.min(Screen:getWidth() - rx, math.ceil(r.w))
-    local rh = math.min(Screen:getHeight() - ry, math.ceil(r.h))
-    if self.stroke_fast_refresh then
-        -- Fast monochrome waveform: lowest e-ink latency for dark ink
-        Screen:refreshFast(rx, ry, rw, rh)
-    else
-        -- UI waveform: needed for proper shading of light/colored ink
-        Screen:refreshUI(rx, ry, rw, rh)
-    end
-    self.dirty_region = nil
-end
-
 -- Restart the underline hold timer whenever the pen moves beyond the
 -- "still" tolerance; leave it running while the pen rests.
 function Pencil:trackUnderlineHold(x, y)
@@ -822,7 +810,7 @@ end
 -- Match the same first eligible group as assignStrokeToGroup, without adding
 -- the live stroke to persistent ink before the native annotation is saved.
 function Pencil:getUnderlineStrokeGroup(stroke, bbox)
-    local lines = { { bbox = bbox } }
+    local lines = { { bbox = bbox, live = true } }
     for _, group in ipairs(self.annotation_groups or {}) do
         if group.page == stroke.page and group.bbox
                 and math.abs((stroke.datetime or 0)
@@ -836,7 +824,7 @@ function Pencil:getUnderlineStrokeGroup(stroke, bbox)
                 local previous_bbox = self:getUnderlineBbox(previous)
                 if not previous_bbox or previous.page ~= stroke.page
                         or previous.color_name ~= stroke.color_name then
-                    return { { bbox = bbox } }
+                    return { { bbox = bbox, live = true } }
                 end
                 lines[#lines + 1] = { bbox = previous_bbox, index = index }
             end
@@ -848,7 +836,25 @@ function Pencil:getUnderlineStrokeGroup(stroke, bbox)
         if a.bbox.y0 == b.bbox.y0 then return a.bbox.x0 < b.bbox.x0 end
         return a.bbox.y0 < b.bbox.y0
     end)
-    return lines
+    -- Only keep the run of lines around the live one that sit close together:
+    -- the saved range runs from the first to the last line, so a distant
+    -- earlier line would drag everything between into the underline.
+    local function gap(a, b)
+        return math.abs((b.bbox.y0 + b.bbox.y1) / 2 - (a.bbox.y0 + a.bbox.y1) / 2)
+    end
+    local first, last
+    for i, line in ipairs(lines) do
+        if line.live then first, last = i, i end
+    end
+    while first > 1 and gap(lines[first - 1], lines[first]) <= UNDERLINE_MAX_LINE_GAP do
+        first = first - 1
+    end
+    while last < #lines and gap(lines[last], lines[last + 1]) <= UNDERLINE_MAX_LINE_GAP do
+        last = last + 1
+    end
+    local cluster = {}
+    for i = first, last do cluster[#cluster + 1] = lines[i] end
+    return cluster
 end
 
 -- Fired after resting at the final line: save one native text range covering
@@ -865,8 +871,9 @@ function Pencil:checkUnderlineHold()
         if not (start_pos and end_pos) then return end
         line.start_pos, line.end_pos = start_pos, end_pos
     end
-    if not self:underlineTextAbove(lines[1].bbox, lines[#lines].bbox,
-            lines[1].start_pos, lines[#lines].end_pos) then return end
+    local saved, annotation = self:underlineTextAbove(lines[1].bbox, lines[#lines].bbox,
+            lines[1].start_pos, lines[#lines].end_pos)
+    if not saved then return end
 
     self.current_stroke = nil
     self.dirty_region = nil
@@ -875,6 +882,13 @@ function Pencil:checkUnderlineHold()
     for _, line in ipairs(lines) do
         if line.index then removed[line.index] = true end
     end
+    -- Everything the gesture replaced, so undo can put the ink back.
+    local replaced = {}
+    for index, saved_stroke in ipairs(self.strokes) do
+        if removed[index] then replaced[#replaced + 1] = saved_stroke end
+    end
+    stroke._hl_cover = nil
+    replaced[#replaced + 1] = stroke
     if next(removed) then
         self:cancelPendingSave()
         local retained, remap = {}, {}
@@ -902,6 +916,10 @@ function Pencil:checkUnderlineHold()
         self:refreshDogear()
         self:saveStrokes()
     end
+    -- One undo step removes the native underline and brings the ink back.
+    table.insert(self.undo_stack, {
+        type = "underline", strokes = replaced, annotation = annotation,
+    })
     -- Earlier lines and their bookmarks may lie outside the live stroke bbox.
     UIManager:setDirty(self.ui.dialog or self.view, "ui")
 end
@@ -955,7 +973,7 @@ function Pencil:underlineTextAbove(bbox, last_bbox, start_pos, end_pos)
     local stroke = self.current_stroke
     local color_name = stroke and stroke.color_name
         or self.tool_settings[TOOL_PEN].color_name or "Black"
-    selected.color = string.lower(color_name)
+    selected.color = self:getUnderlineColor(color_name)
 
     local rh = self.ui.highlight
     rh.selected_text = selected
@@ -971,7 +989,57 @@ function Pencil:underlineTextAbove(bbox, last_bbox, start_pos, end_pos)
         logger.warn("Pencil: saving underline failed:", tostring(err))
     end
     if rh.clear then pcall(rh.clear, rh) end
-    return saved
+    if not saved then return false end
+    -- saveHighlight returns the new annotation's index; keep the item itself
+    -- so undo can find it again after other annotations shift around it.
+    local annotations = self.ui.annotation and self.ui.annotation.annotations
+    local item = type(err) == "number" and annotations and annotations[err] or selected
+    return true, item
+end
+
+-- KOReader highlight color name for a pen color. It has no black, so colors
+-- it can't store fall back to its explicit gray underline.
+function Pencil:getUnderlineColor(color_name)
+    local name = string.lower(color_name or "")
+    if UNDERLINE_COLORS[name] then return name end
+    return "gray"
+end
+
+local function samePosition(a, b)
+    if a == b then return true end
+    return type(a) == "table" and type(b) == "table"
+        and a.page == b.page and a.x == b.x and a.y == b.y
+end
+
+-- Delete the native underline made by a hold, for undo. Returns whether an
+-- annotation was found and removed.
+function Pencil:removeUnderlineAnnotation(ref)
+    local annotations = self.ui and self.ui.annotation and self.ui.annotation.annotations
+    if not (ref and annotations) then return false end
+    local index
+    for i, item in ipairs(annotations) do
+        if item == ref then index = i break end
+    end
+    if not index then
+        for i, item in ipairs(annotations) do
+            if item.drawer == "underscore" and samePosition(item.pos0, ref.pos0)
+                    and samePosition(item.pos1, ref.pos1) then
+                index = i
+                break
+            end
+        end
+    end
+    if not index then return false end
+    local rh = self.ui.highlight
+    local ok
+    if rh and rh.deleteHighlight then
+        -- Also removes the annotation from a PDF if it was written into it.
+        ok = pcall(rh.deleteHighlight, rh, index)
+    elseif self.ui.bookmark and self.ui.bookmark.removeItemByIndex then
+        ok = pcall(self.ui.bookmark.removeItemByIndex, self.ui.bookmark, index)
+    end
+    UIManager:setDirty(self.ui.dialog or self.ui.view, "ui")
+    return ok == true
 end
 
 -- End stroke from raw input
@@ -1298,7 +1366,7 @@ function Pencil:loadSettings()
     self.experimental_pen_width = settings.experimental_pen_width or false
     self.experimental_color_picker = settings.experimental_color_picker or false
     self.experimental_text_highlight = settings.experimental_text_highlight or false
-    self.underline_hold = settings.underline_hold ~= false
+    self.underline_hold = settings.underline_hold or false
     -- Load pen color by name and look up the actual color value
     local color_name = settings.pen_color_name
     if color_name then
@@ -1570,7 +1638,7 @@ function Pencil:addToMainMenu(menu_items)
                     },
                     {
                         text = _("Underline by holding at line end"),
-                        help_text = _("Draw a line under text and rest the pen at the end for a moment: the stroke group is replaced by one native KOReader underline spanning the first through last line, in the pen color."),
+                        help_text = _("It replaces your ink. Draw a line under text and rest the pen at the end for a moment: the lines are replaced by one native KOReader underline in the pen color (a black pen gives KOReader's gray underline). Undo brings the ink back."),
                         checked_func = function()
                             return self.underline_hold
                         end,
@@ -1880,7 +1948,11 @@ function Pencil:undoLastStroke()
             self:saveStrokes()
             UIManager:setDirty(self.view, "ui")
         end
-    elseif last_action.type == "delete" then
+    elseif last_action.type == "delete" or last_action.type == "underline" then
+        if last_action.type == "underline" then
+            -- Take the native underline away; its ink is restored below.
+            self:removeUnderlineAnnotation(last_action.annotation)
+        end
         -- Restore deleted strokes
         for _, stroke in ipairs(last_action.strokes) do
             table.insert(self.strokes, stroke)

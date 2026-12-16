@@ -97,7 +97,7 @@ end
 
 -- Three text lines occupy y = 100..120, 140..160 and 180..200.
 local function in_text(pos)
-    return pos.x >= 50 and pos.x <= 900 and ((pos.y >= 100 and pos.y <= 120) or (pos.y >= 140 and pos.y <= 160) or (pos.y >= 180 and pos.y <= 200))
+    return pos.x >= 50 and pos.x <= 900 and ((pos.y >= 100 and pos.y <= 120) or (pos.y >= 140 and pos.y <= 160) or (pos.y >= 180 and pos.y <= 200) or (pos.y >= 260 and pos.y <= 300))
 end
 
 local function new_pencil(opts)
@@ -274,9 +274,11 @@ describe("grouped multiline underline (real main.lua)", function()
         assert.is_true(saved[1].pos1.y >= 180 and saved[1].pos1.y <= 200)
         assert.are.equal(1,#p.strokes)
         assert.are.equal(500,p.strokes[1].points[1].y)
-        assert.are.equal(2,#p.undo_stack)
+        assert.are.equal(3,#p.undo_stack)
         assert.are.equal(1,p.undo_stack[1].stroke_idx)
         assert.are.equal("delete",p.undo_stack[2].type)
+        assert.are.equal("underline",p.undo_stack[3].type)
+        assert.are.equal(3,#p.undo_stack[3].strokes) -- two grouped lines + the live one
         assert.is_nil(p.current_stroke)
         assert.are.equal("yellow",p.ui.view.highlight.saved_color)
         for _, name in ipairs({"cancelPendingSave","rebuildPageIndex",
@@ -326,7 +328,7 @@ describe("grouped multiline underline (real main.lua)", function()
     end)
     it("keeps all ink when any group line has no text", function()
         local p, saved = grouped()
-        p.strokes[1] = stroke(500)
+        p.strokes[1] = stroke(250) -- close enough to group, but no text above
         p:checkUnderlineHold()
         assert.are.equal(0,#saved)
         assert.are.equal(3,#p.strokes)
@@ -384,5 +386,131 @@ describe("grouped multiline underline (real main.lua)", function()
         assert.are.equal(1,#saved)
         assert.are.equal("purple",saved[1].color)
         assert.are.equal(3,#p.strokes)
+    end)
+end)
+
+describe("underline hold review fixes (real main.lua)", function()
+    local function with_annotations(p)
+        local annotations = {}
+        p.ui.annotation = { annotations = annotations }
+        p.ui.highlight.saveHighlight = function(rh)
+            local item = { drawer = rh.selected_text.drawer, color = rh.selected_text.color,
+                pos0 = rh.selected_text.pos0, pos1 = rh.selected_text.pos1 }
+            annotations[#annotations + 1] = item
+            return #annotations
+        end
+        p.ui.highlight.deleteHighlight = function(_, index) table.remove(annotations, index) end
+        return annotations
+    end
+
+    it("is off unless the saved setting turns it on", function()
+        local previous = _G.G_reader_settings
+        local stored = {}
+        _G.G_reader_settings = setmetatable({
+            readSetting = function() return stored end,
+        }, { __index = function() return function() end end })
+        local p = new_pencil()
+        p.available_colors = {}
+        p:loadSettings()
+        assert.is_false(p.underline_hold)
+        stored.underline_hold = true
+        p:loadSettings()
+        assert.is_true(p.underline_hold)
+        _G.G_reader_settings = previous
+    end)
+
+    it("maps pen colors to KOReader colors, with gray for black", function()
+        local p = new_pencil()
+        assert.are.equal("red", p:getUnderlineColor("Red"))
+        assert.are.equal("olive", p:getUnderlineColor("Olive"))
+        assert.are.equal("gray", p:getUnderlineColor("Gray"))
+        assert.are.equal("gray", p:getUnderlineColor("Black"))
+        assert.are.equal("gray", p:getUnderlineColor(nil))
+    end)
+
+    it("saves a black pen underline as gray", function()
+        local p, saved = grouped()
+        p.annotation_groups = {}
+        p.current_stroke.color_name = "Black"
+        p:checkUnderlineHold()
+        assert.are.equal("gray", saved[1].color)
+    end)
+
+    it("undo removes the underline and restores every replaced stroke", function()
+        local p = grouped()
+        local annotations = with_annotations(p)
+        p:checkUnderlineHold()
+        assert.are.equal(1, #annotations)
+        assert.are.equal(1, #p.strokes)
+        p:undoLastStroke()
+        assert.are.equal(0, #annotations)
+        assert.are.equal(4, #p.strokes)
+        local ys = {}
+        for _, s in ipairs(p.strokes) do ys[#ys + 1] = s.points[1].y end
+        table.sort(ys)
+        assert.are.same({ 126, 166, 206, 500 }, ys)
+        assert.is_true(p.cleanup_calls.saveStrokes)
+    end)
+
+    it("undo restores the ink of a single converted line", function()
+        local p = grouped()
+        p.annotation_groups = {}
+        local annotations = with_annotations(p)
+        p:checkUnderlineHold()
+        assert.are.equal(3, #p.strokes)
+        p:undoLastStroke()
+        assert.are.equal(0, #annotations)
+        assert.are.equal(4, #p.strokes)
+    end)
+
+    it("undo still restores ink if the underline was already deleted", function()
+        local p = grouped()
+        local annotations = with_annotations(p)
+        p:checkUnderlineHold()
+        annotations[1] = nil
+        p:undoLastStroke()
+        assert.are.equal(4, #p.strokes)
+    end)
+
+    it("undo leaves unrelated annotations alone", function()
+        local p = grouped()
+        local annotations = with_annotations(p)
+        annotations[1] = { drawer = "lighten", pos0 = { page = 1, x = 1, y = 1 }, pos1 = { page = 1, x = 2, y = 2 } }
+        p:checkUnderlineHold()
+        assert.are.equal(2, #annotations)
+        p:undoLastStroke()
+        assert.are.equal(1, #annotations)
+        assert.are.equal("lighten", annotations[1].drawer)
+    end)
+
+    it("does not underline between lines that are far apart", function()
+        local p, saved = grouped()
+        p.strokes = { stroke(126), stroke(300), stroke(500) }
+        p.current_stroke = stroke(340)
+        p.annotation_groups[1].bbox = { x0 = 100, x1 = 400, y0 = 126, y1 = 301 }
+        p.annotation_groups[1].stroke_indices = { 1, 2 }
+        p:checkUnderlineHold()
+        assert.are.equal(1, #saved)
+        -- Starts at the line at y=300 (text 260..300), not the far one at 126.
+        assert.is_true(saved[1].pos0.y >= 260)
+        -- The far line stays as ink.
+        assert.are.equal(2, #p.strokes)
+        assert.are.equal(126, p.strokes[1].points[1].y)
+    end)
+
+    it("keeps lines at exactly the maximum gap together", function()
+        local p = grouped()
+        p.strokes = { stroke(126), stroke(166), stroke(500) }
+        p.current_stroke = stroke(206)
+        p.strokes[1] = stroke(86)  -- 80 px above its neighbor: still grouped
+        assert.are.equal(3, candidates(p))
+        p.strokes[1] = stroke(46)  -- 120 px: still grouped
+        assert.are.equal(3, candidates(p))
+        p.strokes[1] = stroke(45)  -- 121 px: dropped
+        assert.are.equal(2, candidates(p))
+    end)
+
+    it("does not define the removed refresh helper", function()
+        assert.is_nil(Pencil.refreshDirtyRegion)
     end)
 end)

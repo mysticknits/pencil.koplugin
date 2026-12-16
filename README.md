@@ -97,9 +97,9 @@ When enabled, the picker also shows pen width options (3, 5, 7, 9), rendered as 
 
 ### Underline by holding at line end
 
-Draw horizontal lines under the text, lifting between lines, then hold at the end of the final line for about **600 ms**. Eligible strokes in the same annotation group become **one native KOReader underline in the pen color**. Hold only on the final line: already converted native underlines are not merged later.
+Draw horizontal lines under the text, lifting between lines, then hold at the end of the final line for about **600 ms**. Eligible strokes in the same annotation group become **one native KOReader underline in the pen color**. Only lines close together (within about 120 px of each other) are joined, so a distant earlier line stays as ink. Hold only on the final line: already converted native underlines are not merged later.
 
-**To configure:** Pencil menu > Experimental > Underline by holding at line end. Enabled by default; independent of Bookmark sync and side-button text highlighting.
+**To enable:** Pencil menu > Experimental > Underline by holding at line end. Off by default, because the conversion replaces your ink; independent of Bookmark sync and side-button text highlighting.
 
 ### Text highlight (side button)
 
