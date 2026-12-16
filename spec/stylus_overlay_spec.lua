@@ -20,7 +20,8 @@ local function loadPencil()
         "device", "dispatcher", "docsettings", "ui/widget/container/framecontainer", "ui/geometry",
         "ui/gesturerange", "ui/widget/horizontalgroup", "ui/widget/horizontalspan",
         "ui/widget/verticalgroup", "ui/widget/verticalspan", "ui/size",
-        "ui/widget/infomessage", "ui/widget/container/widgetcontainer",
+        "ui/widget/infomessage", "ui/widget/buttondialog", "ui/widget/multiinputdialog", "ui/widget/textviewer",
+        "ui/network/manager", "json", "lib/myscript", "ui/widget/container/widgetcontainer",
         "libs/libkoreader-lfs", "ui/time", "ffi/util", "ui/uimanager",
     }
     for _, name in ipairs(stubbed) do

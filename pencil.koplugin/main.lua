@@ -76,6 +76,12 @@ local STROKES_PATH_SETTING = "pencil_strokes_path"
 -- version came from a newer Pencil; it's left untouched (see loadStrokes).
 local STROKES_FILE_VERSION = 5
 local ANNOTATION_HOLD_HIT_PAD = 18  -- extra pixels around annotation bbox
+-- MyScript requests run in a subprocess; these keep a slow or unreachable
+-- network from tying it up for long.
+local MYSCRIPT_BLOCK_TIMEOUT = 5         -- seconds without data from the server
+local MYSCRIPT_TOTAL_TIMEOUT = 15        -- seconds for one whole request
+local MYSCRIPT_MAX_TRANSPORT_FAILURES = 3 -- consecutive network failures before giving up
+local MYSCRIPT_POLL_INTERVAL = 0.2       -- seconds between checks of the subprocess
 
 -- Module-level reference to the most recently initialized Pencil instance.
 -- Used by the bookmark-list hook (a class-level monkey-patch installed once)
@@ -1862,6 +1868,9 @@ end
 function Pencil:onDrawHold(ges)
     if not self:isEnabled() or self:isOverlayActive() then return false end
 
+    -- While the pen is writing, a pause must never open the annotation menu.
+    if self.pen_down then return true end
+
     -- Annotation/badge interception has priority over ReaderHighlight.
     if ges and ges.pos then
         local group = self:findGroupBadgeAtPoint(ges.pos.x, ges.pos.y)
@@ -1872,7 +1881,6 @@ function Pencil:onDrawHold(ges)
         end
     end
 
-    if self.pen_down then return true end
     local is_pen = select(1, self:isPenInput(ges))
     if not is_pen then return false end
     return true
@@ -3461,9 +3469,9 @@ end
 function Pencil:showMyScriptSettingsDialog()
     local dialog
     dialog = MultiInputDialog:new{
-        title = _("MyScript settings"),
+        title = _("MyScript cloud settings"),
         fields = {
-            { description = _("Recognition language"), text = self.myscript_language or "en_US", hint = "en_US" },
+            { description = _("Strokes you recognize are sent to MyScript's cloud servers.\n\nRecognition language"), text = self.myscript_language or "en_US", hint = "en_US" },
             { description = _("Application key"), text = self.myscript_application_key or "",
               help_text = _("Application specific identifier from MyScript Developper page. Stored plain text in Koreader settings."),
 },
@@ -3518,6 +3526,8 @@ function Pencil:createMyScriptClient()
         content_type = "Text",
         client_name = "koreader-pencil-plugin",
         client_version = "1.1.0",
+        block_timeout = MYSCRIPT_BLOCK_TIMEOUT,
+        total_timeout = MYSCRIPT_TOTAL_TIMEOUT,
     }
 end
 
@@ -3549,10 +3559,6 @@ function Pencil:setAnnotationGroupText(group, text, engine)
         self:syncGroupBookmark(group)
     end
     return true
-end
-
-function Pencil:enrichAnnotationGroup(group, text)
-    return self:setAnnotationGroupText(group, text, "myscript")
 end
 
 function Pencil:showAnnotationTextEditor(group)
@@ -3595,92 +3601,201 @@ function Pencil:showAnnotationTextEditor(group)
     dialog:onShowKeyboard()
 end
 
-function Pencil:recognizeGroupWithClient(client, group)
-    local strokes, conversion_error = self:getMyScriptStrokesForGroup(group)
-    if not strokes then
-        return nil, conversion_error
+-- Runs in the subprocess: only talks to the network and never touches plugin
+-- state, because anything changed in a forked child is lost. Each job is
+-- { strokes = ... }; returns one { text = ... } or { error = "..." } per job.
+-- Stops after a few network failures in a row instead of waiting out a
+-- timeout for every remaining job when offline.
+function Pencil.recognizeJobs(client, jobs, language)
+    local results = {}
+    local transport_failures = 0
+    for i, job in ipairs(jobs) do
+        if transport_failures >= MYSCRIPT_MAX_TRANSPORT_FAILURES then
+            results[i] = { error = _("Skipped after repeated network failures.") }
+        else
+            local ok, text, api_error = pcall(client.recognize_text, client, job.strokes, {
+                language = language,
+            })
+            if not ok then
+                logger.warn("Pencil: MyScript call failed:", tostring(text))
+                results[i] = { error = tostring(text) }
+            else
+                text = trimString(text)
+                if text ~= "" then
+                    transport_failures = 0
+                    results[i] = { text = text }
+                else
+                    local message = type(api_error) == "table" and api_error.message or api_error
+                    if type(api_error) == "table" and api_error.kind == "transport" then
+                        transport_failures = transport_failures + 1
+                    else
+                        transport_failures = 0
+                    end
+                    results[i] = { error = tostring(message or _("No text was recognized.")) }
+                end
+            end
+        end
+    end
+    return results
+end
+
+-- The group table in the current drawing that `group` refers to. Groups are
+-- rebuilt while the user keeps writing, so the table captured when the
+-- request started may have been replaced by one with the same id.
+function Pencil:resolveAnnotationGroup(group)
+    for _, current in ipairs(self.annotation_groups or {}) do
+        if current == group then return current end
+    end
+    if group and group.id then
+        for _, current in ipairs(self.annotation_groups or {}) do
+            if current.id == group.id then return current end
+        end
+    end
+    return nil
+end
+
+-- Parent side of a recognition: store each result with setAnnotationGroupText
+-- (the child's changes never reach us), then save once.
+-- Returns the number recognized and the number failed.
+function Pencil:applyRecognitionResults(jobs, results)
+    local recognized, failed = 0, 0
+    for i, job in ipairs(jobs) do
+        local group = self:resolveAnnotationGroup(job.group)
+        local result = results[i] or { error = _("No result received.") }
+        if group then
+            if result.text and self:setAnnotationGroupText(group, result.text, "myscript") then
+                group.transcription_error = nil
+                group.transcription_error_datetime = nil
+                recognized = recognized + 1
+            else
+                group.transcription_error = tostring(result.error or _("Unknown recognition error"))
+                group.transcription_error_datetime = os.time()
+                failed = failed + 1
+                logger.warn("Pencil: recognition failed for group", group.id or "(no id)",
+                    group.transcription_error)
+            end
+        end
+    end
+    self:saveStrokes()
+    return recognized, failed
+end
+
+-- Collect the subprocess' answer without blocking the UI. Calls
+-- on_done(results) or on_done(nil, message). Gives up when the child exits
+-- without writing anything, and kills it after timeout_s seconds.
+function Pencil:waitForRecognition(pid, pipe_fd, timeout_s, on_done)
+    local json = require("json")
+    local deadline = os.time() + timeout_s
+
+    local function reap(tries)
+        if not util.isSubProcessDone(pid) and tries > 0 then
+            UIManager:scheduleIn(1, function() reap(tries - 1) end)
+        end
     end
 
-    local ok, text, api_error = pcall(client.recognize_text, client, strokes, {
-        language = self.myscript_language,
-    })
-    if not ok then
-        logger.warn("Pencil: MyScript call failed:", tostring(text))
-        return nil, { message = tostring(text), kind = "unexpected" }
-    end
-    text = trimString(text)
-    if text == "" then
-        return nil, api_error or { message = _("No text was recognized.") }
+    local function finish(output)
+        reap(5)
+        local ok, decoded = pcall(json.decode, output)
+        if not ok or type(decoded) ~= "table" then
+            return on_done(nil, _("The recognition result could not be read."))
+        end
+        if decoded.fatal then
+            return on_done(nil, tostring(decoded.fatal))
+        end
+        return on_done(decoded.results or {})
     end
 
-    self:enrichAnnotationGroup(group, text)
-    return text
+    local function check()
+        local available = util.getNonBlockingReadSize(pipe_fd)
+        if available and available > 0 then
+            -- Data is ready, so this only waits for the child to finish writing.
+            return finish(util.readAllFromFD(pipe_fd))
+        end
+        if util.isSubProcessDone(pid) then
+            -- Gone already: read once more in case it wrote just before exiting.
+            -- The pipe is at EOF so this returns at once, and closes the fd.
+            local output = util.readAllFromFD(pipe_fd)
+            if output ~= "" then return finish(output) end
+            return on_done(nil, _("The recognition process ended without a result."))
+        end
+        if os.time() >= deadline then
+            util.terminateSubProcess(pid)
+            UIManager:scheduleIn(1, function()
+                util.readAllFromFD(pipe_fd)  -- closes the fd; the child is dead
+                reap(5)
+            end)
+            return on_done(nil, _("Recognition timed out."))
+        end
+        UIManager:scheduleIn(MYSCRIPT_POLL_INTERVAL, check)
+    end
+    check()
+end
+
+-- Recognize the given jobs ({ group = ..., strokes = ... }) in a subprocess so
+-- the UI never blocks on the network, then call on_done(recognized, failed) or
+-- on_done(nil, nil, message) when nothing could be recognized at all.
+function Pencil:recognizeInSubprocess(jobs, on_done)
+    local client, client_error = self:createMyScriptClient()
+    if not client then
+        return on_done(nil, nil, T(_("Invalid MyScript configuration: %1"), tostring(client_error)))
+    end
+    local language = self.myscript_language
+    local pid, pipe_fd = util.runInSubProcess(function(_child_pid, write_fd)
+        local json = require("json")
+        local ok, output = pcall(function()
+            return json.encode({ results = Pencil.recognizeJobs(client, jobs, language) })
+        end)
+        if not ok then output = json.encode({ fatal = tostring(output) }) end
+        util.writeToFD(write_fd, output, true)
+    end, true, false)
+    if not pid or not pipe_fd then
+        return on_done(nil, nil, _("Failed to start recognition subprocess."))
+    end
+
+    local timeout_s = #jobs * (MYSCRIPT_TOTAL_TIMEOUT + 2) + 5
+    self:waitForRecognition(pid, pipe_fd, timeout_s, function(results, message)
+        if not results then return on_done(nil, nil, message) end
+        local recognized, failed = self:applyRecognitionResults(jobs, results)
+        on_done(recognized, failed)
+    end)
+end
+
+function Pencil:hasMyScriptKeys()
+    return trimString(self.myscript_application_key) ~= ""
+        and trimString(self.myscript_hmac_key) ~= ""
 end
 
 function Pencil:recognizeAnnotationGroup(group)
-    if trimString(self.myscript_application_key) == ""
-            or trimString(self.myscript_hmac_key) == "" then
+    if not self:hasMyScriptKeys() then
         self:showMyScriptSettingsDialog()
         return
     end
 
-    NetworkMgr:runWhenOnline(
-        function()
-            local client, client_error = self:createMyScriptClient()
-            if not client then
-                UIManager:show(InfoMessage:new{
-                                   text = T(_("Invalid MyScript configuration: %1"), tostring(client_error)),
-                })
-                return
-            end
-
+    NetworkMgr:runWhenOnline(function()
+        local strokes, conversion_error = self:getMyScriptStrokesForGroup(group)
+        if not strokes then
             UIManager:show(InfoMessage:new{
-                               text = _("Recognizing handwriting..."),
-                               timeout = 1,
+                text = T(_("Recognition failed: %1"),
+                    tostring(conversion_error and conversion_error.message or conversion_error)),
             })
-
-            -- Run recognition in a subprocess to avoid blocking UI
-            local _pid, pipe_fd = util.runInSubProcess(
-                function(_child_pid, write_fd)
-                    local text, error_value = self:recognizeGroupWithClient(client, group)
-                    local result = { text = text, error_value = error_value }
-                    -- Serialize result as JSON for communication
-                    local json = require("json")
-                    local output = json.encode(result)
-                    util.writeToFD(write_fd, output, true)
-                end,
-                true, false)
-
-        if pipe_fd then
-            local json = require("json")
-            local function check_pipe()
-                local avail = util.getNonBlockingReadSize(pipe_fd)
-                if avail and avail > 0 then
-                    -- Now safe to read all and block, since data is ready
-                    local output = util.readAllFromFD(pipe_fd)
-                    local result = json.decode(output)
-                    if not result.text then
-                        local message = result.error_value and result.error_value.message or result.error_value
-                        UIManager:show(InfoMessage:new{
-                            text = T(_("Recognition failed: %1"), tostring(message)),
-                        })
-                        return
-                    end
-                    group.transcription = result.text
-                    group.transcription_language = self.myscript_language
-                    self:saveStrokes()
-                    self:showRecognizedText(result.text, group)
-                else
-                    -- Schedule next check (using KOReader's timer)
-                    UIManager:scheduleIn(0.1, check_pipe)
-                end
-            end
-            check_pipe()
-        else
-            UIManager:show(InfoMessage:new{
-                text = _("Failed to start recognition subprocess."),
-            })
+            return
         end
+
+        local progress = InfoMessage:new{ text = _("Recognizing handwriting...") }
+        UIManager:show(progress)
+        self:recognizeInSubprocess({ { group = group, strokes = strokes } },
+            function(recognized, _failed, message)
+                UIManager:close(progress)
+                local current = self:resolveAnnotationGroup(group)
+                if recognized and recognized > 0 and current then
+                    self:showRecognizedText(current.transcription, current)
+                    return
+                end
+                if not message and current then message = current.transcription_error end
+                UIManager:show(InfoMessage:new{
+                    text = T(_("Recognition failed: %1"), tostring(message or _("Unknown recognition error"))),
+                })
+            end)
     end)
 end
 
@@ -3817,11 +3932,11 @@ function Pencil:editAllRecognizedText()
     dialog:onShowKeyboard()
 end
 
--- Recognize every current annotation group, enrich groups and their referenced
--- strokes, then persist once. Processing continues after per-group failures.
+-- Recognize every current annotation group in the background, enrich groups
+-- and their referenced strokes, then persist once. Groups that fail are
+-- counted and the others still get their text.
 function Pencil:recognizeAllAnnotationGroups()
-    if trimString(self.myscript_application_key) == ""
-            or trimString(self.myscript_hmac_key) == "" then
+    if not self:hasMyScriptKeys() then
         self:showMyScriptSettingsDialog()
         return
     end
@@ -3831,44 +3946,49 @@ function Pencil:recognizeAllAnnotationGroups()
     end
 
     NetworkMgr:runWhenOnline(function()
-        local client, client_error = self:createMyScriptClient()
-        if not client then
-            UIManager:show(InfoMessage:new{
-                text = T(_("Invalid MyScript configuration: %1"), tostring(client_error)),
-            })
-            return
-        end
-
-        local recognized, failed = 0, 0
-        UIManager:show(InfoMessage:new{
-            text = T(_("Recognizing %1 annotation group(s)..."), #self.annotation_groups),
-            timeout = 1,
-        })
-
+        local jobs, unconvertible = {}, 0
         for group_index, group in ipairs(self.annotation_groups) do
-            local text, error_value = self:recognizeGroupWithClient(client, group)
-            if text then
-                group.transcription_error = nil
-                recognized = recognized + 1
+            local strokes, conversion_error = self:getMyScriptStrokesForGroup(group)
+            if strokes then
+                jobs[#jobs + 1] = { group = group, strokes = strokes }
             else
-                local message = error_value and error_value.message or error_value
-                group.transcription_error = tostring(message or _("Unknown recognition error"))
+                unconvertible = unconvertible + 1
+                group.transcription_error = tostring(conversion_error and conversion_error.message
+                    or _("Unknown recognition error"))
                 group.transcription_error_datetime = os.time()
-                failed = failed + 1
-                logger.warn("Pencil: recognition failed for group", group_index,
+                logger.warn("Pencil: cannot recognize group", group_index,
                     group.id or "(no id)", group.transcription_error)
             end
         end
 
-        -- Persist all group fields and all stroke-level enrichment atomically
-        -- through the plugin's existing sidecar serialization path.
-        self:saveStrokes()
-
-        local summary = T(_("Recognized %1 annotation group(s)."), recognized)
-        if failed > 0 then
-            summary = summary .. "\n" .. T(_("Failed: %1."), failed)
+        local function show_summary(recognized, failed, message)
+            if not recognized then
+                UIManager:show(InfoMessage:new{
+                    text = T(_("Recognition failed: %1"), tostring(message)),
+                })
+                return
+            end
+            failed = failed + unconvertible
+            local summary = T(_("Recognized %1 annotation group(s)."), recognized)
+            if failed > 0 then
+                summary = summary .. "\n" .. T(_("Failed: %1."), failed)
+            end
+            UIManager:show(InfoMessage:new{ text = summary, timeout = 4 })
         end
-        UIManager:show(InfoMessage:new{ text = summary, timeout = 4 })
+
+        if #jobs == 0 then
+            self:saveStrokes()
+            return show_summary(0, 0)
+        end
+
+        local progress = InfoMessage:new{
+            text = T(_("Recognizing %1 annotation group(s)..."), #jobs),
+        }
+        UIManager:show(progress)
+        self:recognizeInSubprocess(jobs, function(recognized, failed, message)
+            UIManager:close(progress)
+            show_summary(recognized, failed, message)
+        end)
     end)
 end
 
