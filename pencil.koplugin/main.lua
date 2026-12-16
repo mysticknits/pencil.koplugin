@@ -103,6 +103,10 @@ local Pencil = InputContainer:extend{
 
     -- Delayed refresh - only refresh after user stops writing
     pending_refresh = nil,
+
+    -- Strokes shown temporarily in black by the live black preview; they are
+    -- repainted in their own color when the delayed refresh fires.
+    pending_color_strokes = nil,
     refresh_delay_ms = 600, -- Wait 600ms after last stroke before final refresh
     -- Screen-space bbox of strokes drawn since the last delayed refresh fired.
     -- The post-lift "clean" refresh is scoped to this region instead of the
@@ -161,6 +165,7 @@ function Pencil:init()
     self.annotation_groups = {}  -- Annotation groups for bookmark integration
     self.strokes_loaded = false  -- Set true after successful loadStrokes
     self.undo_stack = {}
+    self.pending_color_strokes = {}
 
     -- Initialize highlighter color (yellow)
     self.tool_settings[TOOL_HIGHLIGHTER].color = Blitbuffer.Color8(0xDD)  -- Light gray for e-ink
@@ -265,6 +270,21 @@ function Pencil:init()
     self:installBookmarkHook()
 
     logger.info("Pencil: initialized, enabled =", self:isEnabled(), "tool =", self.current_tool, "strokes =", #self.strokes)
+end
+
+-- The color to draw a stroke with while it is being written. With the live
+-- black preview on, colored pen strokes are drawn in black (white in night
+-- mode) for faster feedback. The second return value tells whether the
+-- preview color is in use, so callers never repeat this check themselves.
+function Pencil:getLiveStrokeColor(stroke)
+    if self.live_black_preview
+        and stroke.tool == TOOL_PEN
+        and stroke.color_name
+        and stroke.color_name ~= "Black" then
+        return Screen.night_mode and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK, true
+    end
+
+    return stroke.color, false
 end
 
 -- Dispatcher event handlers (for custom gesture mapping)
@@ -670,11 +690,12 @@ function Pencil:addRawPoint(x, y)
     local n = #self.current_stroke.points
 
     local width = self.current_stroke.width
-    local color = self.current_stroke.color
+    local color, previewing = self:getLiveStrokeColor(self.current_stroke)
     local half_w = math.floor(width / 2) + 2  -- padding for antialiasing
 
-    -- Reinvert color in night mode (if it's not black or gray)
-    if Screen.night_mode and self.current_stroke.color_name ~= "Black" and self.current_stroke.color_name ~= "Gray" then
+    -- Reinvert color in night mode (if it's not black or gray). The preview
+    -- color already accounts for night mode.
+    if not previewing and Screen.night_mode and self.current_stroke.color_name ~= "Black" and self.current_stroke.color_name ~= "Gray" then
         color = color:invert()
     end
 
@@ -742,7 +763,12 @@ function Pencil:addRawPoint(x, y)
             local rw = math.min(Screen:getWidth() - rx, math.ceil(r.w))
             local rh = math.min(Screen:getHeight() - ry, math.ceil(r.h))
             -- Use UI refresh mode for proper color rendering on color e-ink
-            Screen:refreshUI(rx, ry, rw, rh)
+            local _, previewing = self:getLiveStrokeColor(self.current_stroke)
+            if previewing then
+                Screen:refreshFast(rx, ry, rw, rh)
+            else
+                Screen:refreshUI(rx, ry, rw, rh)
+            end
             self.dirty_region = nil
         end
     end
@@ -774,6 +800,15 @@ function Pencil:endRawStroke()
         -- Not when nothing was saved, e.g. a hold that opened the color
         -- picker: a fast refresh over it would grey out its swatches.
         self:scheduleDelayedRefresh()
+
+        -- The stroke was drawn in black straight into Screen.bb. Keep a
+        -- reference so it can be repainted in its real color after the delay.
+        local _, previewing = self:getLiveStrokeColor(self.current_stroke)
+        if previewing then
+            self.pending_color_strokes = self.pending_color_strokes or {}
+            self.pending_color_strokes[#self.pending_color_strokes + 1] =
+                self.current_stroke
+        end
     else
         if self.input_debug_mode then
             self:writeDebugLog("endRawStroke: NOT SAVED (no current_stroke or no points)")
@@ -1095,6 +1130,8 @@ function Pencil:loadSettings()
             end
         end
     end
+    -- Live rendering options
+    self.live_black_preview = settings.live_black_preview or false
 end
 
 -- Save plugin settings
@@ -1108,6 +1145,7 @@ function Pencil:saveSettings()
         pen_color_name = self.tool_settings[TOOL_PEN].color_name,
         swap_eraser_and_highlighter = self.swap_eraser_and_highlighter,
         pen_width = self.tool_settings[TOOL_PEN].width,
+        live_black_preview = self.live_black_preview,
     })
 end
 
@@ -1360,6 +1398,24 @@ function Pencil:addToMainMenu(menu_items)
                                     timeout = 2,
                                 })
                             end
+                        end,
+                    },
+                    {
+                        text = _("Live black preview"),
+                        help_text = _("Draw colored pen strokes in black while writing for faster visual feedback on color e-ink devices. The final delayed refresh redraws them using the selected color."),
+                        checked_func = function()
+                            return self.live_black_preview
+                        end,
+                        callback = function()
+                            self.live_black_preview = not self.live_black_preview
+                            self:saveSettings()
+
+                            UIManager:show(InfoMessage:new{
+                                               text = self.live_black_preview
+                                                   and _("Live black preview enabled.")
+                                                   or _("Live black preview disabled."),
+                                               timeout = 2,
+                            })
                         end,
                     },
                 },
@@ -1831,7 +1887,20 @@ function Pencil:accumulateRefreshBbox(stroke)
     end
 end
 
--- Schedule a delayed refresh after writing stops
+-- Whether a stroke is still part of the drawing (not erased or undone).
+function Pencil:hasStroke(stroke)
+    for i = #self.strokes, 1, -1 do
+        if self.strokes[i] == stroke then return true end
+    end
+    return false
+end
+
+-- Schedule a delayed refresh after writing stops.
+-- With the live black preview on, colored strokes were first displayed in
+-- black for low latency. The refresh then repaints the ones that still exist
+-- in their saved color and pushes only the accumulated stroke bbox through
+-- the color waveform, instead of the usual fast refresh. With the preview
+-- off, or when nothing is left to repaint, only the fast refresh runs.
 function Pencil:scheduleDelayedRefresh()
     -- Cancel any existing pending refresh
     self:cancelPendingRefresh()
@@ -1843,13 +1912,39 @@ function Pencil:scheduleDelayedRefresh()
         if self.pending_refresh == action then self.pending_refresh = nil end
         local bbox = self.pending_refresh_bbox
         self.pending_refresh_bbox = nil
+        local color_strokes = self.pending_color_strokes or {}
+        self.pending_color_strokes = {}
+        if bbox then
+            bbox = PencilGeometry.bboxClampToScreen(bbox, Screen:getWidth(), Screen:getHeight())
+        end
+        local rw = bbox and (bbox.x1 - bbox.x0) or 0
+        local rh = bbox and (bbox.y1 - bbox.y0) or 0
+
+        if self.live_black_preview and rw > 0 and rh > 0 then
+            -- Replace the temporary black pixels directly with the final
+            -- colored strokes. Strokes erased or undone in the meantime are
+            -- skipped, or they would be painted back.
+            local repainted = false
+            for _, stroke in ipairs(color_strokes) do
+                if self:hasStroke(stroke)
+                        and stroke.page == self:getCurrentPage()
+                        and not stroke.embedded then
+                    self:renderStroke(Screen.bb, stroke)
+                    repainted = true
+                end
+            end
+            if repainted then
+                Screen:refreshUI(math.floor(bbox.x0), math.floor(bbox.y0),
+                    math.ceil(rw), math.ceil(rh))
+                logger.dbg("Pencil: delayed color refresh triggered")
+                return
+            end
+        end
+
         if bbox then
             -- Scope the fast refresh to the region the recent strokes touched,
             -- so only that part of the panel updates. The strokes are already
             -- in the framebuffer; this only pushes them to the e-ink panel.
-            bbox = PencilGeometry.bboxClampToScreen(bbox, Screen:getWidth(), Screen:getHeight())
-            local rw = bbox.x1 - bbox.x0
-            local rh = bbox.y1 - bbox.y0
             if rw > 0 and rh > 0 then
                 local region = Geom:new{ x = bbox.x0, y = bbox.y0, w = rw, h = rh }
                 UIManager:setDirty(self.view, "fast", region)
@@ -1863,6 +1958,7 @@ function Pencil:scheduleDelayedRefresh()
         end
         logger.dbg("Pencil: delayed refresh triggered")
     end
+
     self.pending_refresh = action
     UIManager:scheduleIn(self.refresh_delay_ms / 1000, action)
 end
@@ -2603,7 +2699,8 @@ function Pencil:onDrawTouch(ges)
     -- E-ink displays show "ghost" pixels when framebuffer changes, providing visual feedback
     -- Refresh only happens after user stops writing (delayed refresh)
     local width = tool_settings.width
-    local color = tool_settings.color
+    local color = self:getLiveStrokeColor(self.current_stroke)
+
     local half_w = math.floor(width / 2)
     if effective_tool == TOOL_HIGHLIGHTER then
         self:drawHighlighterSegment(Screen.bb, ges.pos.x, ges.pos.y, ges.pos.x, ges.pos.y,
