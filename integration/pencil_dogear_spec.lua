@@ -27,8 +27,9 @@ describe("Pencil dogear", function()
 
     before_each(function()
         local doc_settings = DocSettings:open(sample_epub)
+        local sidecar_dir = DocSettings:getSidecarDir(sample_epub)
         -- purge() leaves files it doesn't know about, like the plugin's own.
-        os.remove(doc_settings.doc_sidecar_dir .. "/pencil_strokes.lua")
+        os.remove(sidecar_dir .. "/pencil_strokes.lua")
         doc_settings:purge()
         readerui = ReaderUI:new{
             dimen = Screen:getSize(),
