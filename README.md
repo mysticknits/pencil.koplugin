@@ -103,6 +103,12 @@ In EPUBs, a highlight can cross pages: drag into the bottom-right corner to carr
 
 **To enable:** Pencil menu > Experimental > Text highlight (side button)
 
+### Handwriting recognition (MyScript)
+
+Turns a handwritten annotation into text (searchable through bookmarks) using the MyScript cloud service. **Your strokes are sent to MyScript's servers**, so it stays off until you add your own keys: create a free MyScript developer account, then enter the application key and HMAC key under Pencil menu > Handwriting recognition > Configure MyScript. The keys are stored as plain text in KOReader's settings.
+
+Hold a finger on an annotation to recognize it or edit its text, or recognize every annotation from the menu. Recognition runs in the background with short network timeouts, so a slow or missing connection does not freeze the reader; it reports an error instead.
+
 ### Bookmark Sync
 
 When enabled, the plugin automatically groups your pencil strokes into logical annotations (based on timing and proximity) and creates KOReader bookmarks for each one. This means annotated pages show up in the **Bookmarks menu**, so you can quickly navigate back to pages you've written on.

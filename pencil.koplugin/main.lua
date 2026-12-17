@@ -6,6 +6,7 @@ Enables freehand drawing and annotation with stylus on supported devices.
 --]]--
 
 local Blitbuffer = require("ffi/blitbuffer")
+local ButtonDialog = require("ui/widget/buttondialog")
 local CenterContainer = require("ui/widget/container/centercontainer")
 local DataStorage = require("datastorage")
 local Device = require("device")
@@ -28,6 +29,10 @@ local Screen = Device.screen
 local Size = require("ui/size")
 local InfoMessage = require("ui/widget/infomessage")
 local InputContainer = require("ui/widget/container/inputcontainer")
+local MultiInputDialog = require("ui/widget/multiinputdialog")
+local TextViewer = require("ui/widget/textviewer")
+local NetworkMgr = require("ui/network/manager")
+local MyScript = require("lib/myscript")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local lfs = require("libs/libkoreader-lfs")
@@ -35,6 +40,7 @@ local logger = require("logger")
 local _ = require("gettext")
 local T = require("ffi/util").template
 local time = require("ui/time")
+local util = require("ffi/util")
 
 -- Check if device supports touch input
 if not Device:isTouchDevice() then
@@ -45,6 +51,8 @@ end
 local TOOL_PEN = "pen"
 local TOOL_HIGHLIGHTER = "highlighter"
 local TOOL_ERASER = "eraser"
+
+local function trimString(v) return tostring(v or ""):match("^%s*(.-)%s*$") end
 
 -- Color picker trigger settings
 local COLOR_PICKER_DELAY_MS = 500  -- How long pen must be held still (milliseconds)
@@ -66,7 +74,14 @@ local IMAGE_BADGE_MARGIN_GAP = 5         -- gap from text/screen edge for margin
 local STROKES_PATH_SETTING = "pencil_strokes_path"
 -- Format of pencil_strokes.lua this version writes. A file with a higher
 -- version came from a newer Pencil; it's left untouched (see loadStrokes).
-local STROKES_FILE_VERSION = 4
+local STROKES_FILE_VERSION = 5
+local ANNOTATION_HOLD_HIT_PAD = 18  -- extra pixels around annotation bbox
+-- MyScript requests run in a subprocess; these keep a slow or unreachable
+-- network from tying it up for long.
+local MYSCRIPT_BLOCK_TIMEOUT = 5         -- seconds without data from the server
+local MYSCRIPT_TOTAL_TIMEOUT = 15        -- seconds for one whole request
+local MYSCRIPT_MAX_TRANSPORT_FAILURES = 3 -- consecutive network failures before giving up
+local MYSCRIPT_POLL_INTERVAL = 0.2       -- seconds between checks of the subprocess
 
 -- Module-level reference to the most recently initialized Pencil instance.
 -- Used by the bookmark-list hook (a class-level monkey-patch installed once)
@@ -1072,6 +1087,11 @@ function Pencil:loadSettings()
     self.experimental_pen_width = settings.experimental_pen_width or false
     self.experimental_color_picker = settings.experimental_color_picker or false
     self.experimental_text_highlight = settings.experimental_text_highlight or false
+    -- MyScript handwriting recognition settings.
+    self.myscript_language = settings.myscript_language or "en_US"
+    self.myscript_application_key = settings.myscript_application_key or ""
+    self.myscript_hmac_key = settings.myscript_hmac_key or ""
+
     -- Load pen color by name and look up the actual color value
     local color_name = settings.pen_color_name
     if color_name then
@@ -1105,6 +1125,9 @@ function Pencil:saveSettings()
         experimental_pen_width = self.experimental_pen_width,
         experimental_color_picker = self.experimental_color_picker,
         experimental_text_highlight = self.experimental_text_highlight,
+        myscript_language = self.myscript_language,
+        myscript_application_key = self.myscript_application_key,
+        myscript_hmac_key = self.myscript_hmac_key,
         pen_color_name = self.tool_settings[TOOL_PEN].color_name,
         swap_eraser_and_highlighter = self.swap_eraser_and_highlighter,
         pen_width = self.tool_settings[TOOL_PEN].width,
@@ -1360,6 +1383,47 @@ function Pencil:addToMainMenu(menu_items)
                                     timeout = 2,
                                 })
                             end
+                        end,
+                    },
+                },
+                separator = true,
+            },
+            {
+                text = _("Handwriting recognition"),
+                help_text = _("Provides handscript recognition through Myscript cloud service. Push strokes to cloud and require a (free) Myscript developper account."),
+                sub_item_table = {
+                    { text = _("Configure MyScript"),
+                      callback = function() self:showMyScriptSettingsDialog() end,
+                      help_text = _("Configure MyScript language and cloud keys. Require a (free) Myscript developper account"),
+                    },
+                    { text = _("Recognize latest annotation group"),
+                      enabled_func = function() return self:getLatestAnnotationGroupOnCurrentPage() ~= nil end,
+                      callback = function() local g = self:getLatestAnnotationGroupOnCurrentPage(); if g then self:recognizeAnnotationGroup(g) end end },
+                    {
+                        text = _("Recognize all annotation groups"),
+                        enabled_func = function()
+                            return self.annotation_groups and #self.annotation_groups > 0
+                        end,
+                        callback = function()
+                            self:recognizeAllAnnotationGroups()
+                        end,
+                    },
+                    {
+                        text = _("Show all recognized text"),
+                        enabled_func = function()
+                            return self:hasRecognizedAnnotations()
+                        end,
+                        callback = function()
+                            self:showAllRecognizedText()
+                        end,
+                    },
+                    {
+                        text = _("Edit all recognized text"),
+                        enabled_func = function()
+                            return self:hasRecognizedAnnotations()
+                        end,
+                        callback = function()
+                            self:editAllRecognizedText()
                         end,
                     },
                 },
@@ -1804,14 +1868,21 @@ end
 function Pencil:onDrawHold(ges)
     if not self:isEnabled() or self:isOverlayActive() then return false end
 
-    -- If raw input detected pen, block hold to prevent reader highlight mode
+    -- While the pen is writing, a pause must never open the annotation menu.
     if self.pen_down then return true end
 
-    -- Fallback: check pen input via gesture system's slot data
-    local is_pen, _ = self:isPenInput(ges)
-    if not is_pen then return false end
+    -- Annotation/badge interception has priority over ReaderHighlight.
+    if ges and ges.pos then
+        local group = self:findGroupBadgeAtPoint(ges.pos.x, ges.pos.y)
+            or self:findAnnotationGroupAtPoint(ges.pos.x, ges.pos.y)
+        if group then
+            self:showAnnotationHoldMenu(group)
+            return true
+        end
+    end
 
-    -- Block pen hold gestures while drawing mode is active
+    local is_pen = select(1, self:isPenInput(ges))
+    if not is_pen then return false end
     return true
 end
 
@@ -2660,6 +2731,102 @@ function Pencil:getEffectiveTool(is_eraser_end, is_highlighter)
     return self.current_tool
 end
 
+-- Find the topmost visible pencil annotation group at a screen position.
+-- Stale-rotation groups are excluded because their saved bbox is not valid in
+-- the current layout; those remain accessible through their rotation badge.
+function Pencil:findAnnotationGroupAtPoint(x, y)
+    local page = self:getCurrentPage()
+    local rotation = Screen:getRotationMode()
+    local groups = self.annotation_groups or {}
+    for i = #groups, 1, -1 do
+        local group = groups[i]
+        local bbox = group.bbox
+        local same_rotation = group.image_rotation == nil
+            or group.image_rotation == rotation
+        if bbox and same_rotation and self:getGroupCurrentPage(group) == page
+                and x >= bbox.x0 - ANNOTATION_HOLD_HIT_PAD
+                and x <= bbox.x1 + ANNOTATION_HOLD_HIT_PAD
+                and y >= bbox.y0 - ANNOTATION_HOLD_HIT_PAD
+                and y <= bbox.y1 + ANNOTATION_HOLD_HIT_PAD then
+            return group
+        end
+    end
+    return nil
+end
+
+-- Show annotation actions after a priority long press.
+function Pencil:showAnnotationHoldMenu(group)
+    if not group then return end
+
+    local dialog
+    local text = trimString(group.transcription)
+    local rows = {}
+
+    if text ~= "" then
+        rows[#rows + 1] = {{
+            text = _("Show annotation text"),
+            callback = function()
+                UIManager:close(dialog)
+                self:showRecognizedText(text, group)
+            end,
+        }}
+        rows[#rows + 1] = {{
+            text = _("Edit annotation text"),
+            callback = function()
+                UIManager:close(dialog)
+                self:showAnnotationTextEditor(group)
+            end,
+        }}
+        if self.myscript_application_key and self.myscript_application_key ~= "" then
+            rows[#rows + 1] = {{
+                    text = _("Recognize again"),
+                    callback = function()
+                        UIManager:close(dialog)
+                        self:recognizeAnnotationGroup(group)
+                    end,
+            }}
+        end
+    else
+        rows[#rows + 1] = {{
+            text = _("Create annotation text"),
+            callback = function()
+                UIManager:close(dialog)
+                self:showAnnotationTextEditor(group)
+            end,
+        }}
+        if self.myscript_application_key and self.myscript_application_key ~= "" then
+            rows[#rows + 1] = {{
+                    text = _("Recognize this annotation"),
+                    callback = function()
+                        UIManager:close(dialog)
+                        self:recognizeAnnotationGroup(group)
+                    end,
+            }}
+        end
+    end
+
+    if group.image_path then
+        rows[#rows + 1] = {{
+            text = _("Show saved image"),
+            callback = function()
+                UIManager:close(dialog)
+                self:showGroupImagePreview(group)
+            end,
+        }}
+    end
+
+    rows[#rows + 1] = {{
+        text = _("Cancel"),
+        callback = function() UIManager:close(dialog) end,
+    }}
+
+    dialog = ButtonDialog:new{
+        title = T(_("Pencil annotation - page %1"), self:getPageNumber(group.page)),
+        buttons = rows,
+    }
+    UIManager:show(dialog)
+end
+
 -- Called on tap - create a dot or erase at point
 function Pencil:onDrawTap(ges)
     if not self:isEnabled() or self:isOverlayActive() then return false end
@@ -3212,10 +3379,22 @@ function Pencil:syncGroupBookmark(group)
         local datetime = group.id  -- use group id as unique datetime key
         group.bookmark_datetime = datetime
 
+        local transcription = trimString(group.transcription)
+        local bookmark_text
+
+        if transcription ~= "" then
+            bookmark_text = transcription
+        else
+            bookmark_text = string.format(
+                "Pencil annotation on page %d",
+                pageno
+            )
+        end
+
         local item = {
             page = bookmark_page,
             datetime = datetime,
-            text = string.format("Pencil annotation on page %d", pageno),
+            text = bookmark_text,
             chapter = chapter,
         }
 
@@ -3281,6 +3460,536 @@ function Pencil:syncAllBookmarks()
         self:syncGroupBookmark(group)
     end
     logger.info("Pencil: synced", #self.annotation_groups, "annotation group bookmarks")
+end
+
+------------------------------------------------------------------------------
+-- MyScript handwriting recognition
+------------------------------------------------------------------------------
+
+function Pencil:showMyScriptSettingsDialog()
+    local dialog
+    dialog = MultiInputDialog:new{
+        title = _("MyScript cloud settings"),
+        fields = {
+            { description = _("Strokes you recognize are sent to MyScript's cloud servers.\n\nRecognition language"), text = self.myscript_language or "en_US", hint = "en_US" },
+            { description = _("Application key"), text = self.myscript_application_key or "",
+              help_text = _("Application specific identifier from MyScript Developper page. Stored plain text in Koreader settings."),
+},
+            { description = _("HMAC key"), text = self.myscript_hmac_key or "", text_type = "password",
+              help_text = _("Application specific secret from MyScript Developper page. Stored plain text in Koreader settings."),
+            },
+        },
+        buttons = {{
+            { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
+            { text = _("Save"), is_enter_default = true, callback = function()
+                local f = dialog:getFields()
+                local lang, app, hmac = trimString(f[1]), trimString(f[2]), trimString(f[3])
+                if lang == "" or app == "" or hmac == "" then
+                    UIManager:show(InfoMessage:new{ text = _("Language, application key, and HMAC key are required."), timeout = 3 })
+                    return
+                end
+                self.myscript_language, self.myscript_application_key, self.myscript_hmac_key = lang, app, hmac
+                self:saveSettings(); UIManager:close(dialog)
+                UIManager:show(InfoMessage:new{ text = _("MyScript settings saved."), timeout = 2 })
+            end },
+        }},
+    }
+    UIManager:show(dialog); dialog:onShowKeyboard()
+end
+
+function Pencil:getLatestAnnotationGroupOnCurrentPage()
+    local page, latest = self:getCurrentPage(), nil
+    for _, g in ipairs(self.annotation_groups or {}) do
+        if self:getGroupCurrentPage(g) == page and (not latest or (g.datetime_last or g.datetime or 0) > (latest.datetime_last or latest.datetime or 0)) then latest = g end
+    end
+    return latest
+end
+
+function Pencil:getMyScriptStrokesForGroup(group)
+    if not group or type(group.stroke_indices) ~= "table" then return nil, { message = "Invalid annotation group" } end
+    return MyScript.strokes_from_pencil({ strokes = self.strokes, annotation_groups = { group } }, { group_index = 1, pointer_type = "PEN", pointer_id = 0 })
+end
+
+function Pencil:showRecognizedText(text, group)
+    UIManager:show(TextViewer:new{
+        title = T(_("Handwriting - page %1"), self:getPageNumber(group.page)),
+        text = text,
+        text_settings = {},
+    })
+end
+
+function Pencil:createMyScriptClient()
+    return MyScript.new{
+        application_key = self.myscript_application_key,
+        hmac_key = self.myscript_hmac_key,
+        language = self.myscript_language,
+        content_type = "Text",
+        client_name = "koreader-pencil-plugin",
+        client_version = "1.1.0",
+        block_timeout = MYSCRIPT_BLOCK_TIMEOUT,
+        total_timeout = MYSCRIPT_TOTAL_TIMEOUT,
+    }
+end
+
+-- Store text on the group and on every stroke referenced by the group.
+-- A stroke keeps group id + text, which avoids ambiguity if groups are rebuilt.
+function Pencil:setAnnotationGroupText(group, text, engine)
+    text = trimString(text)
+    if not group or text == "" then return false end
+
+    local updated_at = os.time()
+    local source = engine or "manual"
+    group.transcription = text
+    group.transcription_language = self.myscript_language
+    group.transcription_datetime = updated_at
+    group.transcription_engine = source
+
+    for _, stroke_index in ipairs(group.stroke_indices or {}) do
+        local stroke = self.strokes[stroke_index]
+        if stroke then
+            stroke.transcription = text
+            stroke.transcription_group_id = group.id
+            stroke.transcription_language = self.myscript_language
+            stroke.transcription_datetime = updated_at
+            stroke.transcription_engine = source
+        end
+    end
+
+    if self.experimental_bookmark_sync then
+        self:syncGroupBookmark(group)
+    end
+    return true
+end
+
+function Pencil:showAnnotationTextEditor(group)
+    if not group then return end
+
+    local dialog
+    local existing_text = trimString(group.transcription)
+    dialog = MultiInputDialog:new{
+        title = existing_text ~= ""
+            and _("Edit annotation text")
+            or _("Create annotation text"),
+        fields = {{
+            description = _("Text"),
+            text = existing_text,
+            hint = _("Enter annotation text"),
+        }},
+        buttons = {{
+            { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
+            { text = _("Save"), is_enter_default = true, callback = function()
+                local fields = dialog:getFields()
+                local edited_text = trimString(fields and fields[1])
+                if edited_text == "" then
+                    UIManager:show(InfoMessage:new{
+                        text = _("Annotation text cannot be empty."),
+                        timeout = 2,
+                    })
+                    return
+                end
+                self:setAnnotationGroupText(group, edited_text, "manual")
+                self:saveStrokes()
+                UIManager:close(dialog)
+                UIManager:show(InfoMessage:new{
+                    text = _("Annotation text saved."),
+                    timeout = 2,
+                })
+            end },
+        }},
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+-- Runs in the subprocess: only talks to the network and never touches plugin
+-- state, because anything changed in a forked child is lost. Each job is
+-- { strokes = ... }; returns one { text = ... } or { error = "..." } per job.
+-- Stops after a few network failures in a row instead of waiting out a
+-- timeout for every remaining job when offline.
+function Pencil.recognizeJobs(client, jobs, language)
+    local results = {}
+    local transport_failures = 0
+    for i, job in ipairs(jobs) do
+        if transport_failures >= MYSCRIPT_MAX_TRANSPORT_FAILURES then
+            results[i] = { error = _("Skipped after repeated network failures.") }
+        else
+            local ok, text, api_error = pcall(client.recognize_text, client, job.strokes, {
+                language = language,
+            })
+            if not ok then
+                logger.warn("Pencil: MyScript call failed:", tostring(text))
+                results[i] = { error = tostring(text) }
+            else
+                text = trimString(text)
+                if text ~= "" then
+                    transport_failures = 0
+                    results[i] = { text = text }
+                else
+                    local message = type(api_error) == "table" and api_error.message or api_error
+                    if type(api_error) == "table" and api_error.kind == "transport" then
+                        transport_failures = transport_failures + 1
+                    else
+                        transport_failures = 0
+                    end
+                    results[i] = { error = tostring(message or _("No text was recognized.")) }
+                end
+            end
+        end
+    end
+    return results
+end
+
+-- The group table in the current drawing that `group` refers to. Groups are
+-- rebuilt while the user keeps writing, so the table captured when the
+-- request started may have been replaced by one with the same id.
+function Pencil:resolveAnnotationGroup(group)
+    for _, current in ipairs(self.annotation_groups or {}) do
+        if current == group then return current end
+    end
+    if group and group.id then
+        for _, current in ipairs(self.annotation_groups or {}) do
+            if current.id == group.id then return current end
+        end
+    end
+    return nil
+end
+
+-- Parent side of a recognition: store each result with setAnnotationGroupText
+-- (the child's changes never reach us), then save once.
+-- Returns the number recognized and the number failed.
+function Pencil:applyRecognitionResults(jobs, results)
+    local recognized, failed = 0, 0
+    for i, job in ipairs(jobs) do
+        local group = self:resolveAnnotationGroup(job.group)
+        local result = results[i] or { error = _("No result received.") }
+        if group then
+            if result.text and self:setAnnotationGroupText(group, result.text, "myscript") then
+                group.transcription_error = nil
+                group.transcription_error_datetime = nil
+                recognized = recognized + 1
+            else
+                group.transcription_error = tostring(result.error or _("Unknown recognition error"))
+                group.transcription_error_datetime = os.time()
+                failed = failed + 1
+                logger.warn("Pencil: recognition failed for group", group.id or "(no id)",
+                    group.transcription_error)
+            end
+        end
+    end
+    self:saveStrokes()
+    return recognized, failed
+end
+
+-- Collect the subprocess' answer without blocking the UI. Calls
+-- on_done(results) or on_done(nil, message). Gives up when the child exits
+-- without writing anything, and kills it after timeout_s seconds.
+function Pencil:waitForRecognition(pid, pipe_fd, timeout_s, on_done)
+    local json = require("json")
+    local deadline = os.time() + timeout_s
+
+    local function reap(tries)
+        if not util.isSubProcessDone(pid) and tries > 0 then
+            UIManager:scheduleIn(1, function() reap(tries - 1) end)
+        end
+    end
+
+    local function finish(output)
+        reap(5)
+        local ok, decoded = pcall(json.decode, output)
+        if not ok or type(decoded) ~= "table" then
+            return on_done(nil, _("The recognition result could not be read."))
+        end
+        if decoded.fatal then
+            return on_done(nil, tostring(decoded.fatal))
+        end
+        return on_done(decoded.results or {})
+    end
+
+    local function check()
+        local available = util.getNonBlockingReadSize(pipe_fd)
+        if available and available > 0 then
+            -- Data is ready, so this only waits for the child to finish writing.
+            return finish(util.readAllFromFD(pipe_fd))
+        end
+        if util.isSubProcessDone(pid) then
+            -- Gone already: read once more in case it wrote just before exiting.
+            -- The pipe is at EOF so this returns at once, and closes the fd.
+            local output = util.readAllFromFD(pipe_fd)
+            if output ~= "" then return finish(output) end
+            return on_done(nil, _("The recognition process ended without a result."))
+        end
+        if os.time() >= deadline then
+            util.terminateSubProcess(pid)
+            UIManager:scheduleIn(1, function()
+                util.readAllFromFD(pipe_fd)  -- closes the fd; the child is dead
+                reap(5)
+            end)
+            return on_done(nil, _("Recognition timed out."))
+        end
+        UIManager:scheduleIn(MYSCRIPT_POLL_INTERVAL, check)
+    end
+    check()
+end
+
+-- Recognize the given jobs ({ group = ..., strokes = ... }) in a subprocess so
+-- the UI never blocks on the network, then call on_done(recognized, failed) or
+-- on_done(nil, nil, message) when nothing could be recognized at all.
+function Pencil:recognizeInSubprocess(jobs, on_done)
+    local client, client_error = self:createMyScriptClient()
+    if not client then
+        return on_done(nil, nil, T(_("Invalid MyScript configuration: %1"), tostring(client_error)))
+    end
+    local language = self.myscript_language
+    local pid, pipe_fd = util.runInSubProcess(function(_child_pid, write_fd)
+        local json = require("json")
+        local ok, output = pcall(function()
+            return json.encode({ results = Pencil.recognizeJobs(client, jobs, language) })
+        end)
+        if not ok then output = json.encode({ fatal = tostring(output) }) end
+        util.writeToFD(write_fd, output, true)
+    end, true, false)
+    if not pid or not pipe_fd then
+        return on_done(nil, nil, _("Failed to start recognition subprocess."))
+    end
+
+    local timeout_s = #jobs * (MYSCRIPT_TOTAL_TIMEOUT + 2) + 5
+    self:waitForRecognition(pid, pipe_fd, timeout_s, function(results, message)
+        if not results then return on_done(nil, nil, message) end
+        local recognized, failed = self:applyRecognitionResults(jobs, results)
+        on_done(recognized, failed)
+    end)
+end
+
+function Pencil:hasMyScriptKeys()
+    return trimString(self.myscript_application_key) ~= ""
+        and trimString(self.myscript_hmac_key) ~= ""
+end
+
+function Pencil:recognizeAnnotationGroup(group)
+    if not self:hasMyScriptKeys() then
+        self:showMyScriptSettingsDialog()
+        return
+    end
+
+    NetworkMgr:runWhenOnline(function()
+        local strokes, conversion_error = self:getMyScriptStrokesForGroup(group)
+        if not strokes then
+            UIManager:show(InfoMessage:new{
+                text = T(_("Recognition failed: %1"),
+                    tostring(conversion_error and conversion_error.message or conversion_error)),
+            })
+            return
+        end
+
+        local progress = InfoMessage:new{ text = _("Recognizing handwriting...") }
+        UIManager:show(progress)
+        self:recognizeInSubprocess({ { group = group, strokes = strokes } },
+            function(recognized, _failed, message)
+                UIManager:close(progress)
+                local current = self:resolveAnnotationGroup(group)
+                if recognized and recognized > 0 and current then
+                    self:showRecognizedText(current.transcription, current)
+                    return
+                end
+                if not message and current then message = current.transcription_error end
+                UIManager:show(InfoMessage:new{
+                    text = T(_("Recognition failed: %1"), tostring(message or _("Unknown recognition error"))),
+                })
+            end)
+    end)
+end
+
+function Pencil:hasRecognizedAnnotations()
+    for _, group in ipairs(self.annotation_groups or {}) do
+        if trimString(group.transcription) ~= "" then return true end
+    end
+    return false
+end
+
+function Pencil:getAllRecognizedText()
+    local gettext = _
+    local groups = {}
+
+    for _, group in ipairs(self.annotation_groups or {}) do
+        if trimString(group.transcription) ~= "" then
+            groups[#groups + 1] = group
+        end
+    end
+
+    table.sort(groups, function(a, b)
+                   local ap, bp = self:getPageNumber(a.page), self:getPageNumber(b.page)
+
+                   if ap ~= bp then
+                       return ap < bp
+                   end
+
+                   return (a.datetime or 0) < (b.datetime or 0)
+    end)
+
+    local parts = {}
+
+    for index, group in ipairs(groups) do
+        parts[#parts + 1] =
+            T(gettext("Page %1"), self:getPageNumber(group.page))
+            .. "\n"
+            .. trimString(group.transcription)
+    end
+
+    return table.concat(parts, "\n\n")
+end
+
+function Pencil:showAllRecognizedText()
+    local text = self:getAllRecognizedText()
+    if text == "" then
+        UIManager:show(InfoMessage:new{ text = _("No recognized annotations.") })
+        return
+    end
+    UIManager:show(TextViewer:new{
+        title = _("Recognized annotations"),
+        text = text,
+        text_settings = {},
+    })
+end
+
+
+-- Edit every annotation that currently has text. One MultiInput field is bound
+-- to one group directly, avoiding fragile parsing of page labels or separators.
+function Pencil:editAllRecognizedText()
+    local groups = {}
+    for _, group in ipairs(self.annotation_groups or {}) do
+        if trimString(group.transcription) ~= "" then
+            groups[#groups + 1] = group
+        end
+    end
+    table.sort(groups, function(a, b)
+        local ap, bp = self:getPageNumber(a.page), self:getPageNumber(b.page)
+        if ap ~= bp then return ap < bp end
+        return (a.datetime or 0) < (b.datetime or 0)
+    end)
+
+    if #groups == 0 then
+        UIManager:show(InfoMessage:new{ text = _("No recognized annotations.") })
+        return
+    end
+
+    local fields = {}
+    for index, group in ipairs(groups) do
+        fields[index] = {
+            description = T(_("Page %1 - annotation %2"),
+                self:getPageNumber(group.page), index),
+            text = trimString(group.transcription),
+            hint = _("Enter annotation text"),
+        }
+    end
+
+    local dialog
+    dialog = MultiInputDialog:new{
+        title = _("Edit all recognized text"),
+        fields = fields,
+        buttons = {{
+            { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
+            { text = _("Save all"), is_enter_default = true, callback = function()
+                local values = dialog:getFields()
+                if not values or #values ~= #groups then
+                    UIManager:show(InfoMessage:new{
+                        text = _("Unable to read all annotation fields."),
+                        timeout = 2,
+                    })
+                    return
+                end
+
+                -- Validate the whole form before mutating any group, so a single
+                -- empty field cannot leave a partially updated document.
+                local normalized = {}
+                for index = 1, #groups do
+                    normalized[index] = trimString(values[index])
+                    if normalized[index] == "" then
+                        UIManager:show(InfoMessage:new{
+                            text = T(_("Text for annotation %1 cannot be empty."), index),
+                            timeout = 3,
+                        })
+                        return
+                    end
+                end
+
+                local changed = 0
+                for index, group in ipairs(groups) do
+                    if normalized[index] ~= trimString(group.transcription) then
+                        self:setAnnotationGroupText(group, normalized[index], "manual")
+                        changed = changed + 1
+                    end
+                end
+                if changed > 0 then self:saveStrokes() end
+                UIManager:close(dialog)
+                UIManager:show(InfoMessage:new{
+                    text = T(_("Updated %1 annotation(s)."), changed),
+                    timeout = 3,
+                })
+            end },
+        }},
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+-- Recognize every current annotation group in the background, enrich groups
+-- and their referenced strokes, then persist once. Groups that fail are
+-- counted and the others still get their text.
+function Pencil:recognizeAllAnnotationGroups()
+    if not self:hasMyScriptKeys() then
+        self:showMyScriptSettingsDialog()
+        return
+    end
+    if not self.annotation_groups or #self.annotation_groups == 0 then
+        UIManager:show(InfoMessage:new{ text = _("No annotation groups to recognize.") })
+        return
+    end
+
+    NetworkMgr:runWhenOnline(function()
+        local jobs, unconvertible = {}, 0
+        for group_index, group in ipairs(self.annotation_groups) do
+            local strokes, conversion_error = self:getMyScriptStrokesForGroup(group)
+            if strokes then
+                jobs[#jobs + 1] = { group = group, strokes = strokes }
+            else
+                unconvertible = unconvertible + 1
+                group.transcription_error = tostring(conversion_error and conversion_error.message
+                    or _("Unknown recognition error"))
+                group.transcription_error_datetime = os.time()
+                logger.warn("Pencil: cannot recognize group", group_index,
+                    group.id or "(no id)", group.transcription_error)
+            end
+        end
+
+        local function show_summary(recognized, failed, message)
+            if not recognized then
+                UIManager:show(InfoMessage:new{
+                    text = T(_("Recognition failed: %1"), tostring(message)),
+                })
+                return
+            end
+            failed = failed + unconvertible
+            local summary = T(_("Recognized %1 annotation group(s)."), recognized)
+            if failed > 0 then
+                summary = summary .. "\n" .. T(_("Failed: %1."), failed)
+            end
+            UIManager:show(InfoMessage:new{ text = summary, timeout = 4 })
+        end
+
+        if #jobs == 0 then
+            self:saveStrokes()
+            return show_summary(0, 0)
+        end
+
+        local progress = InfoMessage:new{
+            text = T(_("Recognizing %1 annotation group(s)..."), #jobs),
+        }
+        UIManager:show(progress)
+        self:recognizeInSubprocess(jobs, function(recognized, failed, message)
+            UIManager:close(progress)
+            show_summary(recognized, failed, message)
+        end)
+    end)
 end
 
 ------------------------------------------------------------------------------
@@ -4483,6 +5192,11 @@ function Pencil:strokeToSaveable(stroke)
         -- array of {x=,y=} tables, so the serializer doesn't walk every point.
         p = PencilGeometry.packPoints(stroke.points),
         color_name = stroke.color_name,  -- Save color name for persistence
+        transcription = stroke.transcription,
+        transcription_group_id = stroke.transcription_group_id,
+        transcription_language = stroke.transcription_language,
+        transcription_datetime = stroke.transcription_datetime,
+        transcription_engine = stroke.transcription_engine,
     }
 end
 
@@ -4521,6 +5235,11 @@ function Pencil:strokeFromSaved(saved)
         alpha = saved.alpha or tool_settings.alpha,
         datetime = saved.datetime,
         points = points,
+        transcription = saved.transcription,
+        transcription_group_id = saved.transcription_group_id,
+        transcription_language = saved.transcription_language,
+        transcription_datetime = saved.transcription_datetime,
+        transcription_engine = saved.transcription_engine,
     }
 end
 
@@ -4570,7 +5289,8 @@ function Pencil:saveStrokes()
         saveable_strokes[i] = self:strokeToSaveable(stroke)
     end
 
-    -- Serialize and write. Version 4 packs each stroke's points into a single
+    -- Serialize and write. Version 5 keeps v4 packed points and adds optional
+    -- MyScript transcription metadata to strokes and annotation groups. Version 4
     -- "x y x y ..." string (field `p`) instead of an array of {x=,y=} tables,
     -- cutting serialize time + file size on heavily-annotated documents. v3 and
     -- earlier (points array) still load via strokeFromSaved's fallback.
