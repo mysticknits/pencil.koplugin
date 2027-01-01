@@ -362,6 +362,7 @@ function Pencil:handleStylusSlot(input, slot)
         if handled then self.owns_contact = true end
     else
         self.owns_contact = false
+        self.eraser_x, self.eraser_y = nil, nil
     end
     return handled
 end
@@ -412,7 +413,7 @@ function Pencil:routeStylusSlot(input, slot)
             local raw_y = slot.y or self.pen_y
             local x, y = self:transformCoordinates(raw_x, raw_y)
             local page = self:getCurrentPage()
-            local deleted = not overlay and self:eraseAtPoint(x, y, page)
+            local deleted = not overlay and self:eraseTo(x, y, page)
             if deleted then
                 for _, stroke in ipairs(deleted) do
                     table.insert(self.eraser_button_deleted, stroke)
@@ -512,7 +513,7 @@ function Pencil:routeStylusSlot(input, slot)
                     self:writeDebugLog(string.format("ERASE ATTEMPT at (%d, %d) page=%s erasing=%s",
                         x, y, tostring(page), tostring(self.erasing)))
                 end
-                local deleted = not overlay and self:eraseAtPoint(x, y, page)
+                local deleted = not overlay and self:eraseTo(x, y, page)
                 if deleted then
                     for _, stroke in ipairs(deleted) do
                         table.insert(self.eraser_deleted, stroke)
@@ -3957,9 +3958,9 @@ function Pencil:drawHighlighterSegment(bb, x1, y1, x2, y2, width, color, stroke)
     self:paintHighlighterRows(bb, rows, color or Blitbuffer.Color8(0xDD))
 end
 
--- Check if a point is near a stroke (for eraser)
-function Pencil:isPointNearStroke(px, py, stroke, threshold)
-    return PencilGeometry.isPointNearStroke(px, py, stroke, threshold)
+-- Check if a path comes near a stroke (for eraser)
+function Pencil:isPathNearStroke(ax, ay, bx, by, stroke, threshold)
+    return PencilGeometry.isPathNearStroke(ax, ay, bx, by, stroke, threshold)
 end
 
 -- Screen-space refresh rect (x, y, w, h) covering a set of just-deleted
@@ -3988,9 +3989,16 @@ function Pencil:erasedStrokesRefreshRect(strokes)
     return bbox.x0, bbox.y0, w, h
 end
 
+-- Erase everything the eraser passed since its last sample in this contact
+function Pencil:eraseTo(x, y, page)
+    local from_x, from_y = self.eraser_x, self.eraser_y
+    self.eraser_x, self.eraser_y = x, y
+    return self:eraseAtPoint(x, y, page, from_x, from_y)
+end
+
 -- Erase strokes at a given point
 -- Returns array of deleted strokes (for undo), or nil if none
-function Pencil:eraseAtPoint(x, y, page)
+function Pencil:eraseAtPoint(x, y, page, from_x, from_y)
     -- Only erase strokes on the current page
     if self.input_debug_mode then
         self:writeDebugLog(string.format("ERASE: searching %d strokes at (%d, %d)",
@@ -4026,7 +4034,7 @@ function Pencil:eraseAtPoint(x, y, page)
                     self:writeDebugLog(string.format("ERASE: stroke %d bounds: (%d-%d, %d-%d), eraser at (%d,%d) threshold=%d",
                         i, min_x, max_x, min_y, max_y, x, y, eraser_width))
                 end
-                if self:isPointNearStroke(x, y, stroke, eraser_width) then
+                if self:isPathNearStroke(from_x or x, from_y or y, x, y, stroke, eraser_width) then
                     table.insert(deleted, stroke)
                     table.insert(indices_to_remove, i)
                     if self.input_debug_mode then
