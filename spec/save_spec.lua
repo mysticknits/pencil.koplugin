@@ -101,4 +101,20 @@ describe("saveStrokes", function()
         local after = io.open(sidecar .. "/pencil_strokes.lua"):read("*a")
         assert.equals("return {}", after)
     end)
+
+    it("keeps the ink already on disk when saving fails halfway", function()
+        local sidecar = root .. "/book.sdr"
+        assert(lfs.mkdir(sidecar))
+        local path = sidecar .. "/pencil_strokes.lua"
+        local f = assert(io.open(path, "w"))
+        f:write("return { strokes = { {} } }")
+        f:close()
+
+        local dump = package.loaded["dump"]
+        package.loaded["dump"] = function() error("out of memory") end
+        pcall(function() makePencil(sidecar, INK):saveStrokes() end)
+        package.loaded["dump"] = dump
+
+        assert.equals("return { strokes = { {} } }", io.open(path):read("*a"))
+    end)
 end)
