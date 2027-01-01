@@ -357,12 +357,14 @@ end
 -- whichever branch handled the lift, so a stale flag like pen_down can't
 -- keep the plugin from handing later contacts to an overlay.
 function Pencil:handleStylusSlot(input, slot)
+    if not self.owns_contact or not (self.eraser_button_active or self.erasing) then
+        self.eraser_x, self.eraser_y = nil, nil  -- the eraser starts anew, see eraseTo
+    end
     local handled = self:routeStylusSlot(input, slot)
     if slot.id and slot.id >= 0 then
         if handled then self.owns_contact = true end
     else
         self.owns_contact = false
-        self.eraser_x, self.eraser_y = nil, nil
     end
     return handled
 end
@@ -3991,8 +3993,11 @@ end
 
 -- Erase everything the eraser passed since its last sample in this contact
 function Pencil:eraseTo(x, y, page)
-    local from_x, from_y = self.eraser_x, self.eraser_y
-    self.eraser_x, self.eraser_y = x, y
+    local from_x, from_y
+    if page == self.eraser_page then
+        from_x, from_y = self.eraser_x, self.eraser_y
+    end
+    self.eraser_x, self.eraser_y, self.eraser_page = x, y, page
     return self:eraseAtPoint(x, y, page, from_x, from_y)
 end
 

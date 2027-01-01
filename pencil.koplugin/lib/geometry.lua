@@ -18,10 +18,11 @@ local function distanceSqToSegment(px, py, ax, ay, bx, by)
     return dx * dx + dy * dy
 end
 
+local function side(px, py, qx, qy, rx, ry)
+    return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+end
+
 local function segmentsCross(ax, ay, bx, by, cx, cy, dx, dy)
-    local function side(px, py, qx, qy, rx, ry)
-        return (qx - px) * (ry - py) - (qy - py) * (rx - px)
-    end
     return side(ax, ay, bx, by, cx, cy) * side(ax, ay, bx, by, dx, dy) < 0
         and side(cx, cy, dx, dy, ax, ay) * side(cx, cy, dx, dy, bx, by) < 0
 end
