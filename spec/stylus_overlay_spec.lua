@@ -120,6 +120,14 @@ describe("stylus callback and overlays", function()
         page = 2
         assert.is_nil(erase(600))
         assert.equals(600, erase(700))
+
+        pencil.overlay = true
+        erase(800)
+        pencil.overlay = false
+        assert.is_nil(erase(900))
+        pencil:onKeyRelease({ key = "Eraser" })
+        pencil:onKeyPress({ key = "Eraser" })
+        assert.is_nil(erase(1000))
     end)
 
     it("hands the next contact to the overlay once the held one lifts", function()

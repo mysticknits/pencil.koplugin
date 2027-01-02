@@ -390,6 +390,7 @@ function Pencil:routeStylusSlot(input, slot)
     -- stop drawing and erasing under the overlay.
     local overlay = self:isOverlayActive()
     if overlay and not self.owns_contact then return false end
+    if overlay then self.eraser_x, self.eraser_y = nil, nil end
 
     -- Detect eraser end via slot.tool BEFORE key events arrive
     -- This handles the timing issue where stylus callback fires before key events
@@ -555,6 +556,7 @@ function Pencil:routeStylusSlot(input, slot)
     end
 
     -- Handle pen/highlighter mode
+    self.eraser_x, self.eraser_y = nil, nil
     if slot.id and slot.id >= 0 then
         -- Pen down or moving
         if not self.pen_down then
@@ -1589,6 +1591,7 @@ function Pencil:onKeyRelease(key)
     -- Hardware Eraser button released
     if key.key == "Eraser" and self.eraser_button_active then
         logger.info("Pencil: Eraser button RELEASED")
+        self.eraser_x, self.eraser_y = nil, nil
         self.eraser_button_active = false
         if self.eraser_button_deleted and #self.eraser_button_deleted > 0 then
             self:commitErase(self.eraser_button_deleted)
@@ -1601,6 +1604,7 @@ function Pencil:onKeyRelease(key)
     -- BTN_TOOL_RUBBER released (eraser end moved away) - works regardless of pencil enabled state
     if key_str:match("BTN_TOOL_RUBBER") or key_str:match("ToolRubber") then
         logger.info("Pencil: BTN_TOOL_RUBBER release - deactivating eraser mode")
+        self.eraser_x, self.eraser_y = nil, nil
         if self.eraser_button_active and self.eraser_button_deleted and #self.eraser_button_deleted > 0 then
             self:commitErase(self.eraser_button_deleted)
         end
@@ -4695,6 +4699,7 @@ end
 
 -- Handle page changes (paging mode)
 function Pencil:onPageUpdate(pageno)
+    self.eraser_x, self.eraser_y = nil, nil
     -- The page is redrawn in full, so the region the last strokes touched no
     -- longer needs its own refresh; don't let it widen the next page's.
     self.pending_refresh_bbox = nil
@@ -4723,6 +4728,7 @@ end
 
 -- Handle position changes (rolling/scroll mode)
 function Pencil:onUpdatePos()
+    self.eraser_x, self.eraser_y = nil, nil
     -- Clear any in-progress stroke when position changes
     if self.current_stroke and #self.current_stroke.points >= 2 then
         self:cancelPendingSave()
