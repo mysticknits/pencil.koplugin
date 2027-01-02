@@ -357,6 +357,9 @@ end
 -- whichever branch handled the lift, so a stale flag like pen_down can't
 -- keep the plugin from handing later contacts to an overlay.
 function Pencil:handleStylusSlot(input, slot)
+    if not self.owns_contact or not (self.eraser_button_active or self.erasing) then
+        self.eraser_x, self.eraser_y = nil, nil  -- the eraser starts anew, see eraseTo
+    end
     local handled = self:routeStylusSlot(input, slot)
     if slot.id and slot.id >= 0 then
         if handled then self.owns_contact = true end
@@ -387,6 +390,7 @@ function Pencil:routeStylusSlot(input, slot)
     -- stop drawing and erasing under the overlay.
     local overlay = self:isOverlayActive()
     if overlay and not self.owns_contact then return false end
+    if overlay then self.eraser_x, self.eraser_y = nil, nil end
 
     -- Detect eraser end via slot.tool BEFORE key events arrive
     -- This handles the timing issue where stylus callback fires before key events
@@ -412,7 +416,7 @@ function Pencil:routeStylusSlot(input, slot)
             local raw_y = slot.y or self.pen_y
             local x, y = self:transformCoordinates(raw_x, raw_y)
             local page = self:getCurrentPage()
-            local deleted = not overlay and self:eraseAtPoint(x, y, page)
+            local deleted = not overlay and self:eraseTo(x, y, page)
             if deleted then
                 for _, stroke in ipairs(deleted) do
                     table.insert(self.eraser_button_deleted, stroke)
@@ -512,7 +516,7 @@ function Pencil:routeStylusSlot(input, slot)
                     self:writeDebugLog(string.format("ERASE ATTEMPT at (%d, %d) page=%s erasing=%s",
                         x, y, tostring(page), tostring(self.erasing)))
                 end
-                local deleted = not overlay and self:eraseAtPoint(x, y, page)
+                local deleted = not overlay and self:eraseTo(x, y, page)
                 if deleted then
                     for _, stroke in ipairs(deleted) do
                         table.insert(self.eraser_deleted, stroke)
@@ -552,6 +556,7 @@ function Pencil:routeStylusSlot(input, slot)
     end
 
     -- Handle pen/highlighter mode
+    self.eraser_x, self.eraser_y = nil, nil
     if slot.id and slot.id >= 0 then
         -- Pen down or moving
         if not self.pen_down then
@@ -1586,6 +1591,7 @@ function Pencil:onKeyRelease(key)
     -- Hardware Eraser button released
     if key.key == "Eraser" and self.eraser_button_active then
         logger.info("Pencil: Eraser button RELEASED")
+        self.eraser_x, self.eraser_y = nil, nil
         self.eraser_button_active = false
         if self.eraser_button_deleted and #self.eraser_button_deleted > 0 then
             self:commitErase(self.eraser_button_deleted)
@@ -1598,6 +1604,7 @@ function Pencil:onKeyRelease(key)
     -- BTN_TOOL_RUBBER released (eraser end moved away) - works regardless of pencil enabled state
     if key_str:match("BTN_TOOL_RUBBER") or key_str:match("ToolRubber") then
         logger.info("Pencil: BTN_TOOL_RUBBER release - deactivating eraser mode")
+        self.eraser_x, self.eraser_y = nil, nil
         if self.eraser_button_active and self.eraser_button_deleted and #self.eraser_button_deleted > 0 then
             self:commitErase(self.eraser_button_deleted)
         end
@@ -3957,9 +3964,9 @@ function Pencil:drawHighlighterSegment(bb, x1, y1, x2, y2, width, color, stroke)
     self:paintHighlighterRows(bb, rows, color or Blitbuffer.Color8(0xDD))
 end
 
--- Check if a point is near a stroke (for eraser)
-function Pencil:isPointNearStroke(px, py, stroke, threshold)
-    return PencilGeometry.isPointNearStroke(px, py, stroke, threshold)
+-- Check if a path comes near a stroke (for eraser)
+function Pencil:isPathNearStroke(ax, ay, bx, by, stroke, threshold)
+    return PencilGeometry.isPathNearStroke(ax, ay, bx, by, stroke, threshold)
 end
 
 -- Screen-space refresh rect (x, y, w, h) covering a set of just-deleted
@@ -3988,9 +3995,19 @@ function Pencil:erasedStrokesRefreshRect(strokes)
     return bbox.x0, bbox.y0, w, h
 end
 
+-- Erase everything the eraser passed since its last sample in this contact
+function Pencil:eraseTo(x, y, page)
+    local from_x, from_y
+    if page == self.eraser_page then
+        from_x, from_y = self.eraser_x, self.eraser_y
+    end
+    self.eraser_x, self.eraser_y, self.eraser_page = x, y, page
+    return self:eraseAtPoint(x, y, page, from_x, from_y)
+end
+
 -- Erase strokes at a given point
 -- Returns array of deleted strokes (for undo), or nil if none
-function Pencil:eraseAtPoint(x, y, page)
+function Pencil:eraseAtPoint(x, y, page, from_x, from_y)
     -- Only erase strokes on the current page
     if self.input_debug_mode then
         self:writeDebugLog(string.format("ERASE: searching %d strokes at (%d, %d)",
@@ -4026,7 +4043,7 @@ function Pencil:eraseAtPoint(x, y, page)
                     self:writeDebugLog(string.format("ERASE: stroke %d bounds: (%d-%d, %d-%d), eraser at (%d,%d) threshold=%d",
                         i, min_x, max_x, min_y, max_y, x, y, eraser_width))
                 end
-                if self:isPointNearStroke(x, y, stroke, eraser_width) then
+                if self:isPathNearStroke(from_x or x, from_y or y, x, y, stroke, eraser_width) then
                     table.insert(deleted, stroke)
                     table.insert(indices_to_remove, i)
                     if self.input_debug_mode then
@@ -4682,6 +4699,7 @@ end
 
 -- Handle page changes (paging mode)
 function Pencil:onPageUpdate(pageno)
+    self.eraser_x, self.eraser_y = nil, nil
     -- The page is redrawn in full, so the region the last strokes touched no
     -- longer needs its own refresh; don't let it widen the next page's.
     self.pending_refresh_bbox = nil
@@ -4710,6 +4728,7 @@ end
 
 -- Handle position changes (rolling/scroll mode)
 function Pencil:onUpdatePos()
+    self.eraser_x, self.eraser_y = nil, nil
     -- Clear any in-progress stroke when position changes
     if self.current_stroke and #self.current_stroke.points >= 2 then
         self:cancelPendingSave()

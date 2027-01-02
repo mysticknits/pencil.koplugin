@@ -7,29 +7,67 @@ Pure functions for stroke geometry calculations.
 
 local Geometry = {}
 
---- Check if a point is near any point in a stroke.
--- Uses squared distance comparison to avoid sqrt for performance.
--- @param px X coordinate of point to check
--- @param py Y coordinate of point to check
+local function distanceSqToSegment(px, py, ax, ay, bx, by)
+    local lx, ly = bx - ax, by - ay
+    local len_sq = lx * lx + ly * ly
+    local t = 0
+    if len_sq > 0 then
+        t = math.max(0, math.min(1, ((px - ax) * lx + (py - ay) * ly) / len_sq))
+    end
+    local dx, dy = px - ax - t * lx, py - ay - t * ly
+    return dx * dx + dy * dy
+end
+
+local function side(px, py, qx, qy, rx, ry)
+    return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+end
+
+local function segmentsCross(ax, ay, bx, by, cx, cy, dx, dy)
+    return side(ax, ay, bx, by, cx, cy) * side(ax, ay, bx, by, dx, dy) < 0
+        and side(cx, cy, dx, dy, ax, ay) * side(cx, cy, dx, dy, bx, by) < 0
+end
+
+--- Check if the straight path from a to b comes near the line a stroke draws.
+-- A fast pen or eraser leaves its samples far apart, so both are measured as
+-- lines, not as points.
 -- @param stroke Table with points array
 -- @param threshold Distance threshold (default 20)
--- @return boolean True if point is within threshold of any stroke point
-function Geometry.isPointNearStroke(px, py, stroke, threshold)
+-- @return boolean True if the path comes within threshold of the stroke
+function Geometry.isPathNearStroke(ax, ay, bx, by, stroke, threshold)
     if not stroke or not stroke.points then
         return false
     end
 
     threshold = threshold or 20
     local threshold_sq = threshold * threshold
+    local x0, x1 = math.min(ax, bx) - threshold, math.max(ax, bx) + threshold
+    local y0, y1 = math.min(ay, by) - threshold, math.max(ay, by) + threshold
 
-    for _, point in ipairs(stroke.points) do
-        local dx = px - point.x
-        local dy = py - point.y
-        if dx * dx + dy * dy <= threshold_sq then
+    local c = stroke.points[1]
+    for _, d in ipairs(stroke.points) do
+        local cx, cy, dx, dy = c.x, c.y, d.x, d.y
+        if not ((cx < x0 and dx < x0) or (cx > x1 and dx > x1)
+                or (cy < y0 and dy < y0) or (cy > y1 and dy > y1))
+            and (distanceSqToSegment(ax, ay, cx, cy, dx, dy) <= threshold_sq
+                or distanceSqToSegment(bx, by, cx, cy, dx, dy) <= threshold_sq
+                or distanceSqToSegment(cx, cy, ax, ay, bx, by) <= threshold_sq
+                or distanceSqToSegment(dx, dy, ax, ay, bx, by) <= threshold_sq
+                or segmentsCross(ax, ay, bx, by, cx, cy, dx, dy)) then
             return true
         end
+        c = d
     end
     return false
+end
+
+--- Check if a point is near the line a stroke draws.
+-- @param px X coordinate of point to check
+-- @param py Y coordinate of point to check
+-- @param stroke Table with points array
+-- @param threshold Distance threshold (default 20)
+-- @return boolean True if point is within threshold of the stroke
+function Geometry.isPointNearStroke(px, py, stroke, threshold)
+    return Geometry.isPathNearStroke(px, py, px, py, stroke, threshold)
 end
 
 -- Rotation mode constants (matches KOReader's framebuffer constants)

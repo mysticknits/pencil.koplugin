@@ -51,6 +51,24 @@ describe("Geometry", function()
             assert.is_false(Geometry.isPointNearStroke(100, 220, stroke, 10))
         end)
 
+        it("hits the line drawn between two far-apart points", function()
+            local stroke = {
+                points = { { x = 100, y = 100 }, { x = 300, y = 100 } },
+            }
+            assert.is_true(Geometry.isPointNearStroke(200, 105, stroke, 10))
+            assert.is_false(Geometry.isPointNearStroke(200, 120, stroke, 10))
+            assert.is_false(Geometry.isPointNearStroke(320, 100, stroke, 10))
+        end)
+
+        it("hits a line the eraser jumps over between two samples", function()
+            local stroke = {
+                points = { { x = 100, y = 100 }, { x = 300, y = 100 } },
+            }
+            assert.is_true(Geometry.isPathNearStroke(200, 60, 200, 140, stroke, 20))
+            assert.is_false(Geometry.isPathNearStroke(330, 60, 330, 140, stroke, 20))
+            assert.is_false(Geometry.isPathNearStroke(200, 20, 200, 70, stroke, 20))
+        end)
+
         it("uses default threshold of 20", function()
             local stroke = {
                 points = { { x = 100, y = 100 } },

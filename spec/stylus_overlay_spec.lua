@@ -100,6 +100,36 @@ describe("stylus callback and overlays", function()
         assert.is_false(pencil.pen_down)
     end)
 
+    it("erases between two samples, but not across a lift, a tool switch or a page turn", function()
+        local pencil = makePencil()
+        local page, from = 1, nil
+        function pencil:getCurrentPage() return page end
+        function pencil:eraseAtPoint(_, _, _, from_x) from = from_x end
+        function pencil:eraseHighlightAtScreenPos() end
+        local function erase(x, id)
+            pencil:handleStylusSlot(nil, { id = id or 1, x = x, y = 10, tool = TOOL_TYPE_ERASER })
+            return from
+        end
+
+        assert.is_nil(erase(100))
+        assert.equals(100, erase(200))
+        erase(200, -1)
+        assert.is_nil(erase(300))
+        down(pencil, 400, 10)
+        assert.is_nil(erase(500))
+        page = 2
+        assert.is_nil(erase(600))
+        assert.equals(600, erase(700))
+
+        pencil.overlay = true
+        erase(800)
+        pencil.overlay = false
+        assert.is_nil(erase(900))
+        pencil:onKeyRelease({ key = "Eraser" })
+        pencil:onKeyPress({ key = "Eraser" })
+        assert.is_nil(erase(1000))
+    end)
+
     it("hands the next contact to the overlay once the held one lifts", function()
         local pencil = makePencil()
         down(pencil, 100, 100)
