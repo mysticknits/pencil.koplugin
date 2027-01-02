@@ -4580,14 +4580,26 @@ function Pencil:saveStrokes()
         annotation_groups = self.annotation_groups,
     }
 
-    local f, err = io.open(filepath, "w")
+    -- Write a new file and swap it in, so a crash or a full disk halfway never costs
+    -- the ink that was already saved. On FAT, a power cut during the swap still can.
+    local content = "return " .. require("dump")(data)
+    local new_path = filepath .. ".new"
+    local f, err = io.open(new_path, "w")
+    local ok = f ~= nil
     if f then
-        f:write("return " .. require("dump")(data))
-        f:close()
+        ok, err = f:write(content)
+        if ok then ok, err = f:flush() end  -- a full disk only shows here
+        if ok then ok, err = require("ffi/util").fsyncOpenedFile(f) end
+        local closed, close_err = f:close()
+        if ok and not closed then ok, err = false, close_err end
+    end
+    if ok then ok, err = os.rename(new_path, filepath) end
+    if ok then
         self:rememberStrokesFilePath(filepath)
         logger.info("Pencil: saved", #self.strokes, "strokes to", filepath)
     else
-        logger.err("Pencil: failed to open file for writing:", filepath, "error:", err)
+        os.remove(new_path)
+        logger.err("Pencil: failed to save strokes to", filepath, "error:", err)
     end
 end
 
