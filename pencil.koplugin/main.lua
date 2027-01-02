@@ -4580,8 +4580,8 @@ function Pencil:saveStrokes()
         annotation_groups = self.annotation_groups,
     }
 
-    -- Write a new file and swap it in, so a crash, a full disk or a dead battery
-    -- halfway never costs the ink that was already saved.
+    -- Write a new file and swap it in, so a crash or a full disk halfway never costs
+    -- the ink that was already saved. On FAT, a power cut during the swap still can.
     local content = "return " .. require("dump")(data)
     local new_path = filepath .. ".new"
     local f, err = io.open(new_path, "w")
